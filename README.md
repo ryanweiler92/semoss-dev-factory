@@ -1,8 +1,8 @@
 # SEMOSS Lanes
 
 A page for the lanes kit (`~/Documents/SEMOSS/workspace/.lanes`): create and start lanes, name their
-branches, see which ports are in use, reload, stop, reset or remove a lane, and copy a ready-made note
-that tells another agent to work in a lane instead of the main checkouts.
+branches, see which ports are in use, reload, stop, reset or remove a lane, follow a lane's server logs
+live, and copy a ready-made note that tells another agent to work in a lane instead of the main checkouts.
 
 It only runs `semoss-env` and the two setup scripts for you. It never starts, stops or changes the
 main server on :9090.
@@ -18,6 +18,10 @@ Then open http://localhost:3000. The server listens on this Mac only (127.0.0.1)
 - A different lanes folder: `LANES_ROOT=/path/to/.lanes pnpm dev`
 - Each button click is one job. Its record and output are kept in `<lanes folder>/ui-jobs`
   (the newest 40). Jobs keep running if this server restarts.
+- **Show logs** on a lane follows its server's own log files (`<lane>/tomcat/logs`: `catalina.out`,
+  `semossLog.log`, today's access log and Tomcat log; plus its Redis log). A log opens at its end
+  (the last 256 KB) and is read on once a second while the tab is in view. Older, rolled-over files
+  are not listed.
 
 ## Try it without touching real lanes
 
@@ -44,6 +48,7 @@ pnpm typecheck
 - `lib/lanes/logic.ts`: the rules (names, branch names, the exact command for each request). Tested.
 - `lib/lanes/probes.ts`: everything read from the machine (processes, ports, git, Postgres).
 - `lib/lanes/jobs.ts`, `job-runner.mjs`: running commands and keeping their output.
+- `lib/lanes/logs.ts`: a lane's log files, read from a byte offset (`/api/logs/<lane>`).
 - `lib/lanes/state.ts`: the page's picture of the lanes. `lib/lanes/guard.ts`: only this Mac's own
   pages may call the API.
 - `components/lanes/`: the page. `components/ui/`: shadcn-style parts, written by hand because the

@@ -12,7 +12,7 @@ import type { JobSummary, Plan } from "./logic"
 
 const RUNNER = path.join(/* turbopackIgnore: true */ process.cwd(), "lib/lanes/job-runner.mjs")
 const KEEP = 40
-const CHUNK = 512 * 1024
+export const CHUNK = 512 * 1024
 const ID_RE = /^[a-z0-9]+-[a-f0-9]{6}$/
 
 type JobRecord = Pick<JobSummary, "id" | "lane" | "action" | "title" | "startedAt"> & { cwd: string; steps: { cmd: string; args: string[] }[] }
@@ -121,14 +121,11 @@ export function startJob(plan: Plan): JobSummary | { error: string } {
   return summarize(record)
 }
 
-/** Output from byte `from` on, in whole lines while the job is still writing. */
-export function readJob(id: string, from: number): { job: JobSummary; text: string; next: number } | null {
-  const record = ID_RE.test(id) ? (readJson(file(id, "json")) as JobRecord | null) : null
-  if (!record) return null
-  const job = summarize(record)
+/** Up to CHUNK bytes of a file from byte `from` on, in whole lines while the file is still `growing`. */
+export function readChunk(name: string, from: number, growing: boolean): { text: string; next: number } {
   let chunk = Buffer.alloc(0)
   try {
-    const fd = fs.openSync(file(id, "log"), "r")
+    const fd = fs.openSync(name, "r")
     try {
       const size = fs.fstatSync(fd).size
       const start = Math.min(Math.max(0, from), size)
@@ -141,7 +138,15 @@ export function readJob(id: string, from: number): { job: JobSummary; text: stri
   } catch {}
   // stop at the last line break: a half-written line (or half a character) waits for the next read
   const lineEnd = chunk.lastIndexOf(0x0a) + 1
-  if (lineEnd > 0 && (job.status === "running" || chunk.length === CHUNK)) chunk = chunk.subarray(0, lineEnd)
-  else if (lineEnd === 0 && job.status === "running" && chunk.length < CHUNK) chunk = Buffer.alloc(0)
-  return { job, text: chunk.toString("utf8"), next: from + chunk.length }
+  if (lineEnd > 0 && (growing || chunk.length === CHUNK)) chunk = chunk.subarray(0, lineEnd)
+  else if (lineEnd === 0 && growing && chunk.length < CHUNK) chunk = Buffer.alloc(0)
+  return { text: chunk.toString("utf8"), next: from + chunk.length }
+}
+
+/** Output from byte `from` on, in whole lines while the job is still writing. */
+export function readJob(id: string, from: number): { job: JobSummary; text: string; next: number } | null {
+  const record = ID_RE.test(id) ? (readJson(file(id, "json")) as JobRecord | null) : null
+  if (!record) return null
+  const job = summarize(record)
+  return { job, ...readChunk(file(id, "log"), from, job.status === "running") }
 }

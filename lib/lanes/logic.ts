@@ -173,6 +173,32 @@ export function tomcatRunning(psOutput: string, base: string): boolean {
   })
 }
 
+export type LogFile = { name: string; path: string }
+// One read of a lane's logs: the files it has, and the text of one of them from where the last read ended.
+// `skipped`: this read jumped ahead in the file, so there are lines before `text` that were never sent.
+export type LogPart = { files: LogFile[]; file: string | null; text: string; next: number; skipped: boolean }
+
+// The log files worth listing, the two a developer reads most first. Tomcat starts a new dated file every
+// day; only the newest of each kind counts, under its name without the date.
+export function pickLogs(names: string[]): { name: string; file: string }[] {
+  const newest = new Map<string, string>()
+  for (const file of names) {
+    if (!/^[^.].*\.(log|out|txt)$/.test(file)) continue
+    const name = file.replace(/\.\d{4}-\d{2}-\d{2}(?=\.)/, "")
+    if (file > (newest.get(name) ?? "")) newest.set(name, file)
+  }
+  const rank = (name: string) => ["catalina.out", "semossLog.log"].indexOf(name) + 1 || 3
+  return [...newest].map(([name, file]) => ({ name, file })).sort((a, b) => rank(a.name) - rank(b.name) || (a.name < b.name ? -1 : 1))
+}
+
+// Where the next read of a log starts. A log is opened `tail` bytes before its end. A reader that is more
+// than `limit` behind, or whose file was replaced by a shorter one, goes to the end again.
+export function logStart(from: number | null, size: number, tail: number, limit: number): { start: number; skipped: boolean } {
+  if (from !== null && from >= 0 && from <= size && size - from <= limit) return { start: from, skipped: false }
+  const start = Math.max(0, size - tail)
+  return { start, skipped: start > 0 }
+}
+
 // Reads the machine paths out of semoss-env's own header (`NAME = Path("...")`, `NAME = OTHER / "a" / "b"`,
 // `NAME = "text"`), so this app never keeps a second copy of them.
 export function cliConstants(source: string): Record<string, string> {

@@ -1,10 +1,23 @@
 "use client"
 
-import { EllipsisIcon, ExternalLinkIcon, HammerIcon, PlayIcon, PlusIcon, RefreshCwIcon, RotateCcwIcon, SquareIcon, Trash2Icon, TriangleAlertIcon } from "lucide-react"
+import {
+  EllipsisIcon,
+  ExternalLinkIcon,
+  HammerIcon,
+  PlayIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
+  ScrollTextIcon,
+  SquareIcon,
+  Trash2Icon,
+  TriangleAlertIcon,
+} from "lucide-react"
 import * as React from "react"
 
 import { Command, CopyButton, LaneLine, ago, sendCommand, useNow } from "@/components/lanes/bits"
 import { JobPanel } from "@/components/lanes/job-output"
+import { LaneLogs } from "@/components/lanes/lane-logs"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -112,9 +125,12 @@ export function LaneCard({ lane, cli, onChanged }: { lane: Lane; cli: string; on
   const [error, setError] = React.useState<string | null>(null)
   const [asking, setAsking] = React.useState<"rm" | "reset-data" | null>(null)
   const [force, setForce] = React.useState(false)
+  const [logsOpen, setLogsOpen] = React.useState(false)
 
   const { tone, word, detail } = laneStatus(lane)
   const full = lane.mode === "full"
+  // a lane with a server of its own, which is where logs come from
+  const hasServer = full && lane.state !== "unfinished"
   const busy = lane.job?.status === "running"
   const locked = busy || sending
   const canStart = lane.state === "stopped" || lane.state === "unknown"
@@ -269,7 +285,15 @@ export function LaneCard({ lane, cli, onChanged }: { lane: Lane; cli: string; on
           <CopyButton text={agentInstructions(lane, cli)} label="Copy a note that tells another agent to work in this lane, not in the main checkouts">
             Copy agent instructions
           </CopyButton>
+          {hasServer && (
+            <Button variant="outline" aria-expanded={logsOpen} onClick={() => setLogsOpen(!logsOpen)}>
+              <ScrollTextIcon data-icon="inline-start" />
+              {logsOpen ? "Hide logs" : "Show logs"}
+            </Button>
+          )}
         </div>
+
+        {hasServer && logsOpen && <LaneLogs lane={lane} />}
       </div>
 
       {lane.job && (

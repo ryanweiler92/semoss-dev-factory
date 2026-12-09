@@ -6,10 +6,66 @@ import * as React from "react"
 import { ago, secondsBetween, timer, took, useNow } from "@/components/lanes/bits"
 import { Button } from "@/components/ui/button"
 import type { JobSummary } from "@/lib/lanes/logic"
+import { cn } from "@/lib/utils"
 
 const KEEP_LINES = 3000
 // colour codes a tool may print anyway; built from the character code so the pattern holds no control character
 const ANSI = new RegExp(String.fromCharCode(27) + "\\[[0-9;?]*[A-Za-z]", "g")
+
+/** Text that arrives piece by piece (a command's output, a log), kept to its last lines. `box` and `onScroll` go on its <LogBox>. */
+export function useLogText() {
+  // null until the first piece has come
+  const [text, setText] = React.useState<string | null>(null)
+  const box = React.useRef<HTMLPreElement>(null)
+  const atEnd = React.useRef(true)
+
+  const add = React.useCallback((more: string) => {
+    const clean = more.replace(ANSI, "").replace(/\r/g, "")
+    setText((old) => {
+      if (old !== null && !clean) return old
+      const all = (old ?? "") + clean
+      const lines = all.split("\n")
+      // someone who has scrolled up to read keeps their place: far fewer lines are dropped above them
+      const keep = atEnd.current ? KEEP_LINES : KEEP_LINES * 5
+      return lines.length > keep ? lines.slice(-keep).join("\n") : all
+    })
+  }, [])
+
+  // follow new text, unless the reader has scrolled up to look at something
+  React.useLayoutEffect(() => {
+    if (box.current && atEnd.current) box.current.scrollTop = box.current.scrollHeight
+  }, [text])
+
+  const onScroll = React.useCallback((event: React.UIEvent<HTMLPreElement>) => {
+    const el = event.currentTarget
+    atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+  }, [])
+
+  return { text, add, box, onScroll }
+}
+
+/** The box a command's output or a log is read in; `ref`, `onScroll` and `text` come from useLogText. Its children stand in while there is no text. */
+export function LogBox({
+  ref,
+  onScroll,
+  text,
+  label,
+  className,
+  children,
+}: Pick<React.ComponentProps<"pre">, "ref" | "onScroll" | "className" | "children"> & { text: string | null; label: string }) {
+  return (
+    <pre
+      ref={ref}
+      role="group"
+      tabIndex={0}
+      aria-label={label}
+      onScroll={onScroll}
+      className={cn("overflow-auto rounded-2xl bg-muted px-3 py-2.5 font-mono text-xs leading-5 break-words whitespace-pre-wrap", className)}
+    >
+      {text || <span className="text-foreground/70">{children}</span>}
+    </pre>
+  )
+}
 
 /** One command: how it went, and its output on demand. Render it with `key={job.id}`. */
 export function JobPanel({ job, children }: { job: JobSummary; children?: React.ReactNode }) {
@@ -59,11 +115,8 @@ export function JobPanel({ job, children }: { job: JobSummary; children?: React.
 }
 
 function JobLog({ job }: { job: JobSummary }) {
-  // null until the first read has come back
-  const [text, setText] = React.useState<string | null>(null)
+  const { text, add, box, onScroll } = useLogText()
   const [unreadable, setUnreadable] = React.useState(false)
-  const box = React.useRef<HTMLPreElement>(null)
-  const atBottom = React.useRef(true)
 
   React.useEffect(() => {
     let stopped = false
@@ -77,12 +130,7 @@ function JobLog({ job }: { job: JobSummary }) {
         if (stopped) return
         next = part.next
         setUnreadable(false)
-        const clean = part.text.replace(ANSI, "").replace(/\r/g, "")
-        setText((old) => {
-          const all = (old ?? "") + clean
-          const lines = all.split("\n")
-          return lines.length > KEEP_LINES ? lines.slice(-KEEP_LINES).join("\n") : all
-        })
+        add(part.text)
         // every second while it runs; once it is over, straight on until the rest has been handed over
         if (part.job.status === "running") again = setTimeout(read, 1000)
         else if (part.text) again = setTimeout(read, 0)
@@ -97,32 +145,13 @@ function JobLog({ job }: { job: JobSummary }) {
       stopped = true
       clearTimeout(again)
     }
-  }, [job.id])
-
-  // follow new output, unless the reader has scrolled up to look at something
-  React.useLayoutEffect(() => {
-    if (box.current && atBottom.current) box.current.scrollTop = box.current.scrollHeight
-  }, [text])
+  }, [job.id, add])
 
   return (
     <div className="flex flex-col gap-1.5">
-      <pre
-        ref={box}
-        role="group"
-        tabIndex={0}
-        aria-label={`Output of ${job.title}`}
-        onScroll={(event) => {
-          const el = event.currentTarget
-          atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
-        }}
-        className="max-h-72 overflow-auto rounded-2xl bg-muted px-3 py-2.5 font-mono text-xs leading-5 break-words whitespace-pre-wrap"
-      >
-        {text || (
-          <span className="text-foreground/70">
-            {text === null ? "Reading the output…" : job.status === "running" ? "Waiting for the first line of output…" : "This command printed nothing."}
-          </span>
-        )}
-      </pre>
+      <LogBox ref={box} onScroll={onScroll} text={text} label={`Output of ${job.title}`} className="max-h-72">
+        {text === null ? "Reading the output…" : job.status === "running" ? "Waiting for the first line of output…" : "This command printed nothing."}
+      </LogBox>
       {unreadable && (
         <p role="status" className="text-sm">
           Cannot read the output right now. Trying again every few seconds.

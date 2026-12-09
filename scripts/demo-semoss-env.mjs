@@ -64,10 +64,23 @@ async function build(broken) {
   await say("[INFO] BUILD SUCCESS")
 }
 
+// The stand-in server "writes" the logs a lane's Tomcat and Redis do, so the page's log view has something to show.
+// In `name`, DAY becomes the date; in a line, TIME becomes the time.
+function log(name, ...lines) {
+  const at = new Date(Number(process.env.DEMO_NOW) || Date.now()).toISOString()
+  const file = path.join(dir, name.replace("DAY", at.slice(0, 10)))
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.appendFileSync(file, lines.map((line) => line.replace("TIME", at.slice(0, 19).replace("T", " ")) + "\n").join(""))
+}
+
 async function stop() {
-  if (!readState().running[task]) return
+  const running = readState().running[task]
+  if (!running) return
   await say(`Stopping Tomcat PID 4242 (${tomcat})...`, 1500)
   changeState((state) => delete state.running[task])
+  const stopping = `TIME INFO [main] org.apache.coyote.AbstractProtocol.stop Stopping ProtocolHandler ["http-nio-${running.port}"]`
+  log("tomcat/logs/catalina.out", stopping, "TIME INFO [main] org.apache.catalina.core.StandardService.stopInternal Stopping service [Catalina]")
+  log("tomcat/logs/catalina.DAY.log", stopping)
   console.log("Tomcat PID 4242 exited.")
 }
 
@@ -85,6 +98,17 @@ async function start(meta) {
     await say(`Starting Tomcat and debugger 127.0.0.1:${ports(slot).debug} (base: ${tomcat})...`, 3000)
     await say("Waiting for Monolith startup...", 3000)
     changeState((state) => (state.running[task].ready = true))
+    const started = [
+      "TIME INFO [main] org.apache.catalina.startup.VersionLoggerListener.log Server version name:   Apache Tomcat/11.0.24",
+      `TIME INFO [main] org.apache.coyote.AbstractProtocol.start Starting ProtocolHandler ["http-nio-${ports(slot).http}"]`,
+      "TIME INFO [main] org.apache.catalina.startup.Catalina.start Server startup in [8421] milliseconds",
+    ]
+    const loaded = [`[INFO ] TIME p.u.DIHelper:214 [user=] Loaded RDF_Map.prop from ${path.join(dir, "runtime")}`, "[INFO ] TIME p.e.i.SmssUtilities:96 [user=] Loaded 18 engines"]
+    log("tomcat/logs/catalina.out", ...started.slice(0, 2), ...loaded, started[2])
+    log("tomcat/logs/catalina.DAY.log", ...started)
+    log("tomcat/logs/semossLog.log", ...loaded)
+    log("tomcat/logs/localhost_access_log.DAY.txt", '127.0.0.1 - - [TIME] "GET /Monolith/health/ready HTTP/1.1" 200 61')
+    if (meta.redis) log("runtime/redis/redis.log", "4243:M TIME * Ready to accept connections tcp")
     console.log("Tomcat start complete. PID 4242; Monolith READY; /api/config HTTP 200.")
   }
   const { http, https, debug, redis } = ports(meta.slot)
