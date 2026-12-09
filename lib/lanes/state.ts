@@ -2,9 +2,21 @@
 import fs from "node:fs"
 import path from "node:path"
 
-import { CLI, DEMO, ENVS_DIR, LANES_ROOT, kit } from "./config"
+import { CLI, DEMO, ENVS_DIR, INSTRUCTIONS_DIR, LANES_ROOT, kit } from "./config"
+import { keepInstructions } from "./instructions"
 import { listJobs } from "./jobs"
-import { type ControllerState, type JobSummary, type Lane, type RepoInfo, type RepoKey, type RepoName, SLOTS, slotPorts, tomcatRunning } from "./logic"
+import {
+  type ControllerState,
+  type JobSummary,
+  type Lane,
+  type RepoInfo,
+  type RepoKey,
+  type RepoName,
+  SLOTS,
+  agentInstructions,
+  slotPorts,
+  tomcatRunning,
+} from "./logic"
 import { probes } from "./probes"
 
 // `git status` in a checkout the size of Semoss takes about a second, and the page asks every few seconds.
@@ -103,8 +115,12 @@ async function readLane(task: string, ps: string | null, job: JobSummary | null,
     links,
     servesMainWeb: Boolean(full && ownWeb && docBase && docBase !== ownWeb.path),
     job,
+    instructions: null, // readState fills this in
   }
 }
+
+// On globalThis, so there is one timer per server even after a hot reload.
+const booked = globalThis as { lanesNextRead?: ReturnType<typeof setTimeout> }
 
 export async function readState(): Promise<ControllerState> {
   const { found, branchFlag, constants } = kit()
@@ -120,6 +136,18 @@ export async function readState(): Promise<ControllerState> {
   const lanes = (await Promise.all(listTasks().map((task) => readLane(task, ps, latest((job) => job.lane === task), constants))))
     .filter((lane) => lane !== null)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+
+  // Every read brings the instruction files in line with the lanes. A half-made lane gets none: there is nothing to work in yet.
+  const finished = lanes.filter((lane) => lane.state !== "unfinished")
+  const files = keepInstructions(INSTRUCTIONS_DIR, new Map(finished.map((lane) => [lane.task, agentInstructions(lane, CLI)])))
+  for (const lane of lanes) lane.instructions = files.get(lane.task) ?? null
+  // A tab that is out of view stops asking, but a lane's file has to turn right when a command ends.
+  // So while a command runs, each read books the next one (not for ever: a command that hangs is left alone).
+  clearTimeout(booked.lanesNextRead)
+  if (jobs.some((job) => job.status === "running" && Date.now() - Date.parse(job.startedAt) < 30 * 60_000)) {
+    booked.lanesNextRead = setTimeout(() => void readState().catch(() => {}), 3000)
+    booked.lanesNextRead.unref()
+  }
 
   const exists = new Set(lanes.map((lane) => lane.task))
   const stillNews = (job: JobSummary) => job.status === "running" || (job.status !== "done" && Date.now() - Date.parse(job.endedAt ?? job.startedAt) < 15 * 60_000)

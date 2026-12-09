@@ -31,7 +31,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { type JobSummary, type Lane, MAIN_PORT, type RepoInfo, agentInstructions, slotPorts } from "@/lib/lanes/logic"
+import { type JobSummary, type Lane, MAIN_PORT, type RepoInfo, slotPorts } from "@/lib/lanes/logic"
 import { cn } from "@/lib/utils"
 
 const VERBS: Record<string, string> = {
@@ -270,28 +270,36 @@ export function LaneCard({ lane, cli, onChanged }: { lane: Lane; cli: string; on
           </div>
         )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          {lane.links.map((link) => (
-            <Button
-              key={link.label}
-              variant="outline"
-              nativeButton={false}
-              render={<a href={link.url} target="_blank" rel="noreferrer" aria-label={`${link.label} of ${lane.task}, opens in a new tab`} />}
-            >
-              {link.label}
-              <ExternalLinkIcon data-icon="inline-end" />
-            </Button>
-          ))}
-          <CopyButton text={agentInstructions(lane, cli)} label="Copy a note that tells another agent to work in this lane, not in the main checkouts">
-            Copy agent instructions
-          </CopyButton>
-          {hasServer && (
-            <Button variant="outline" aria-expanded={logsOpen} onClick={() => setLogsOpen(!logsOpen)}>
-              <ScrollTextIcon data-icon="inline-start" />
-              {logsOpen ? "Hide logs" : "Show logs"}
-            </Button>
-          )}
-        </div>
+        {(lane.links.length > 0 || lane.instructions || hasServer) && (
+          <div className="flex flex-wrap items-center gap-2">
+            {lane.links.map((link) => (
+              <Button
+                key={link.label}
+                variant="outline"
+                nativeButton={false}
+                render={<a href={link.url} target="_blank" rel="noreferrer" aria-label={`${link.label} of ${lane.task}, opens in a new tab`} />}
+              >
+                {link.label}
+                <ExternalLinkIcon data-icon="inline-end" />
+              </Button>
+            ))}
+            {lane.instructions && (
+              <CopyButton
+                // the same words work typed by hand; the file says the rest and this page keeps it current
+                text={`Work in lane "${lane.task}". First read ${lane.instructions} and follow it.`}
+                label="Copy one line to paste to another agent. It sends the agent to this lane's instruction file, which this page keeps up to date"
+              >
+                Copy agent instructions
+              </CopyButton>
+            )}
+            {hasServer && (
+              <Button variant="outline" aria-expanded={logsOpen} onClick={() => setLogsOpen(!logsOpen)}>
+                <ScrollTextIcon data-icon="inline-start" />
+                {logsOpen ? "Hide logs" : "Show logs"}
+              </Button>
+            )}
+          </div>
+        )}
 
         {hasServer && logsOpen && <LaneLogs lane={lane} />}
       </div>

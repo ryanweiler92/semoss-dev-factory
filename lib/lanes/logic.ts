@@ -55,6 +55,8 @@ export type Lane = {
   // SemossWeb has its own worktree but no build, so the lane serves the main server's UI
   servesMainWeb: boolean
   job: JobSummary | null
+  // this lane's instruction file for agents (see instructions.ts); null while the lane has none
+  instructions: string | null
 }
 
 export type ControllerState = {
@@ -216,47 +218,78 @@ export function cliConstants(source: string): Record<string, string> {
   return found
 }
 
-// The note to paste to an agent that should work in this lane instead of the main checkouts.
+// What an agent that was told to work in this lane has to know. The page keeps it in a file per lane and
+// writes that again whenever this text changes. An address is given only while the lane answers on it: a
+// stopped lane keeps its port on paper, and another lane may be running on that port by then.
 export function agentInstructions(lane: Lane, cli: string): string {
   const mine = lane.repos.filter((repo) => repo.role === "branch" || repo.role === "attached")
   const buildOnly = lane.repos.filter((repo) => repo.role === "build-copy").map((repo) => repo.name)
-  const lines = [`Work in lane "${lane.task}", not in the main checkouts.`, ""]
+  const notHere = lane.repos.filter((repo) => repo.role === "main").map((repo) => repo.name)
+  const devServer = `${cli} ui ${lane.task} --package collaboration`
+  const lines = [
+    `# Lane "${lane.task}"`,
+    "",
+    `Read this if the user told you to work in lane "${lane.task}". The lanes page rewrites this file when the`,
+    "lane changes, so read it again at the start of a task instead of trusting an earlier read.",
+    "",
+    "Work in this lane, not in the main checkouts. Another agent may be working in those, so do not touch them.",
+    "",
+    "## Code",
+    "",
+  ]
 
   if (mine.length) {
-    lines.push("- Code: edit only in these folders (each is its own git worktree):")
-    for (const repo of mine) lines.push(`    ${repo.name}: ${repo.path} (branch ${repo.branch})`)
+    lines.push("Edit only in these folders. Each is its own git worktree:", "")
+    for (const repo of mine)
+      lines.push(`- ${repo.name}: ${repo.path} (${repo.branch === "missing" ? "this folder is missing, tell the user" : `branch ${repo.branch}`})`)
+    lines.push("")
   } else {
-    lines.push("- Code: this lane has no folder of its own to edit. Ask me before changing any code.")
+    lines.push("This lane has no folder of its own to edit. Ask the user before you change any code.")
   }
+  if (buildOnly.length) {
+    const many = buildOnly.length > 1
+    lines.push(`${buildOnly.join(" and ")} in this lane ${many ? "are build-only copies" : "is a build-only copy"}. Do not edit ${many ? "them" : "it"}.`)
+  }
+  if (notHere.length) lines.push(`${notHere.join(" and ")} ${notHere.length > 1 ? "are" : "is"} not in this lane.`)
+  if (mine.length) lines.push("If the task needs a change anywhere else, stop and ask the user.")
   lines.push(
-    "  Do not touch the main checkouts; another agent is working there. Paths in your notes and in",
-    "  the collab map mean the main checkout, so translate them to the lane folders."
+    "Paths in your notes and in the collab map mean the main checkouts. Translate them to this lane's folders.",
+    "No commits and no branches. The user does those.",
+    "",
+    "## Server",
+    ""
   )
-  if (buildOnly.length)
-    lines.push(`- Not yours to edit: ${buildOnly.join(" and ")} in this lane ${buildOnly.length > 1 ? "are build-only copies" : "is a build-only copy"}.`)
 
   if (lane.mode === "ui-only") {
     lines.push(
-      "- Server: this lane has no server of its own. I start its dev server, and it talks to the main",
-      `  server on :${MAIN_PORT}: ${cli} ui ${lane.task} --package collaboration --backend 0`
+      `This lane has no server of its own. Its UI runs on a dev server that talks to the main server on :${MAIN_PORT}.`,
+      `Only the user starts it (${devServer}). Ask the user for its address.`
     )
   } else {
-    const http = lane.slot ? slotPorts(lane.slot).http : null
-    if (lane.state === "ready" && http)
-      lines.push(
-        `- Server: this lane runs on http://localhost:${http}`,
-        `  (UI: http://${lane.task}.localhost:${http}/SemossWeb/packages/client/dist/). Never test against :${MAIN_PORT}.`
-      )
-    else
-      lines.push(`- Server: this lane is not running right now. Ask me to start it and I will give you its address. Never test against :${MAIN_PORT}.`)
+    const http = lane.state === "ready" && lane.slot ? slotPorts(lane.slot).http : null
     lines.push(
-      `- Logs: ${lane.dir}/tomcat/logs/semossLog.log and catalina.out.`,
-      `- Config and data: ${lane.dir}/runtime (its own RDF_Map.prop and database copies).`,
-      `- Compile checks: use the lane's own build under ${lane.dir}/tomcat/releases/current/WEB-INF, not the main Tomcat.`,
-      "- You cannot build or restart the lane. When edits are ready to try, tell me and I will reload it",
-      `  (Reload in the lanes page, or: ${cli} reload ${lane.task}).`
+      http
+        ? `- Running at http://localhost:${http} (UI: http://${lane.task}.localhost:${http}/SemossWeb/packages/client/dist/)`
+        : lane.state === "starting"
+          ? "- Starting. Read this file again in a minute for its address."
+          : lane.state === "stopped"
+            ? "- Stopped. Ask the user to start it, then read this file again for its address."
+            : "- The lanes page cannot see whether this lane is running. Ask the user for its address.",
+      "- Read this file again right before you test. The line above changes when the lane stops, starts or moves to another port,",
+      "  and a port this lane used before may belong to another lane now, so never guess the address.",
+      `- Never test against :${MAIN_PORT}. That is the main server.`,
+      `- You cannot build or restart the lane. When your edits are ready to try, ask the user to reload it (Reload in the lanes page, or: ${cli} reload ${lane.task}).`
     )
+    if (lane.servesMainWeb)
+      lines.push(`- UI changes do not show on the lane's server: it serves the main server's build of SemossWeb. To see them, the user runs the lane's dev server (${devServer}).`)
+    lines.push(
+      `- Logs: ${lane.dir}/tomcat/logs/semossLog.log and catalina.out`,
+      `- Config and data: ${lane.dir}/runtime (its own RDF_Map.prop and database copies)`,
+      `- Compile checks: use the lane's own build under ${lane.dir}/tomcat/releases/current/WEB-INF, not the main Tomcat.`
+    )
+    if (lane.db)
+      lines.push(lane.dbShared ? `- Database: ${lane.db}, the main server's own. What you change there changes the main server's data.` : `- Database: ${lane.db}, this lane's own copy.`)
+    lines.push(lane.scheduler ? "- Scheduled jobs run in this lane." : "- Scheduled jobs are off in this lane.")
   }
-  lines.push("- No commits or branches; I do those.", "", "Task: <what you want done>")
-  return lines.join("\n")
+  return lines.join("\n") + "\n"
 }

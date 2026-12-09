@@ -2,10 +2,11 @@
 
 A page for the lanes kit (`~/Documents/SEMOSS/workspace/.lanes`): create and start lanes, name their
 branches, see which ports are in use, reload, stop, reset or remove a lane, follow a lane's server logs
-live, and copy a ready-made note that tells another agent to work in a lane instead of the main checkouts.
+live, and send another agent to a lane with one line.
 
 It only runs `semoss-env` and the two setup scripts for you. It never starts, stops or changes the
-main server on :9090.
+main server on :9090. The only files it writes are its own, both in the lanes folder: the job records
+in `ui-jobs` and the lanes' agent instructions in `agent-instructions`.
 
 ## Run it
 
@@ -22,6 +23,15 @@ Then open http://localhost:3000. The server listens on this Mac only (127.0.0.1)
   `semossLog.log`, today's access log and Tomcat log; plus its Redis log). A log opens at its end
   (the last 256 KB) and is read on once a second while the tab is in view. Older, rolled-over files
   are not listed.
+- **Copy agent instructions** on a lane copies one line to paste to another agent:
+  `Work in lane "<lane>". First read <lanes folder>/agent-instructions/<lane>.md and follow it.`
+  The page writes that file for every finished lane: its code folders and branches, its address
+  while it is running, its logs, and the rules (not the main checkouts, never :9090, no commits).
+  The file is checked on every read of the page, and by the server itself while a command runs, so
+  it is right when a start or reload ends even with the tab out of view. A change made in a terminal
+  reaches it the next time the page is in view. It is deleted when the lane is removed. It is not
+  inside the lane's own folder, because `semoss-env rm` deletes that folder and would fail on a file
+  written into it at the wrong moment.
 
 ## Try it without touching real lanes
 
@@ -49,6 +59,8 @@ pnpm typecheck
 - `lib/lanes/probes.ts`: everything read from the machine (processes, ports, git, Postgres).
 - `lib/lanes/jobs.ts`, `job-runner.mjs`: running commands and keeping their output.
 - `lib/lanes/logs.ts`: a lane's log files, read from a byte offset (`/api/logs/<lane>`).
+- `lib/lanes/instructions.ts`: keeps the agent instruction files in step with the lanes. Their text
+  is `agentInstructions` in `logic.ts`. Tested.
 - `lib/lanes/state.ts`: the page's picture of the lanes. `lib/lanes/guard.ts`: only this Mac's own
   pages may call the API.
 - `components/lanes/`: the page. `components/ui/`: shadcn-style parts, written by hand because the
