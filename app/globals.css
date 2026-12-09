@@ -24,6 +24,11 @@
     --color-input: var(--input);
     --color-border: var(--border);
     --color-destructive: var(--destructive);
+    --color-destructive-foreground: var(--destructive-foreground);
+    --color-ready: var(--ready);
+    --color-ready-foreground: var(--ready-foreground);
+    --color-busy: var(--busy);
+    --color-busy-foreground: var(--busy-foreground);
     --color-accent-foreground: var(--accent-foreground);
     --color-accent: var(--accent);
     --color-muted-foreground: var(--muted-foreground);
@@ -62,7 +67,13 @@
     --muted-foreground: oklch(0.556 0 0);
     --accent: oklch(0.97 0 0);
     --accent-foreground: oklch(0.205 0 0);
-    --destructive: oklch(0.577 0.245 27.325);
+    --destructive: oklch(0.505 0.213 27.518);
+    --destructive-foreground: oklch(0.985 0 0);
+    /* lane states: ready = its server answers, busy = a command is running or it is still starting */
+    --ready: oklch(0.527 0.154 150);
+    --ready-foreground: oklch(0.985 0.02 150);
+    --busy: oklch(0.666 0.179 58);
+    --busy-foreground: oklch(0.2 0.04 60);
     --border: oklch(0.922 0 0);
     --input: oklch(0.922 0 0);
     --ring: oklch(0.708 0 0);
@@ -98,6 +109,11 @@
     --accent: oklch(0.269 0 0);
     --accent-foreground: oklch(0.985 0 0);
     --destructive: oklch(0.704 0.191 22.216);
+    --destructive-foreground: oklch(0.2 0.05 25);
+    --ready: oklch(0.792 0.209 152);
+    --ready-foreground: oklch(0.2 0.05 150);
+    --busy: oklch(0.828 0.189 84);
+    --busy-foreground: oklch(0.2 0.04 60);
     --border: oklch(1 0 0 / 10%);
     --input: oklch(1 0 0 / 15%);
     --ring: oklch(0.556 0 0);
@@ -125,5 +141,54 @@
     }
   html {
     @apply font-sans;
+    scrollbar-color: color-mix(in oklch, var(--foreground) 35%, transparent) transparent;
     }
+  ::selection {
+    background: color-mix(in oklch, var(--busy) 40%, transparent);
+    color: var(--foreground);
+    }
+  a {
+    text-underline-offset: 3px;
+    }
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+      }
+    }
+}
+
+/* Keyboard focus: one clear ring everywhere. Unlayered on purpose, so it wins over the components' outline-none. */
+:focus-visible:not([data-slot="input"], [data-slot$="-content"]) {
+  outline: 2px solid var(--foreground);
+  outline-offset: 2px;
+}
+[role="menuitem"]:focus-visible {
+  outline-offset: -2px;
+}
+
+/* The lane line: road-marking dashes between a lane's parts. They run while the lane is busy. */
+@utility lane-line {
+  height: 2px;
+  background-image: repeating-linear-gradient(
+    90deg,
+    var(--lane-line-color, color-mix(in oklch, var(--foreground) 22%, transparent)) 0 10px,
+    transparent 10px 18px
+  );
+
+  &[data-busy] {
+    --lane-line-color: var(--busy);
+    animation: lane-run 0.7s linear infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    &[data-busy] {
+      animation: none;
+    }
+  }
+}
+
+@keyframes lane-run {
+  to {
+    background-position-x: 18px;
+  }
 }

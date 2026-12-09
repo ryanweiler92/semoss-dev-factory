@@ -18,6 +18,9 @@
 # production
 /build
 
+# the throwaway lanes folder `pnpm demo` makes
+/.demo/
+
 # misc
 .DS_Store
 *.pem

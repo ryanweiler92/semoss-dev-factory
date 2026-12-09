@@ -1,21 +1,50 @@
-# Next.js template
+# SEMOSS Lanes
 
-This is a Next.js template with shadcn/ui.
+A page for the lanes kit (`~/Documents/SEMOSS/workspace/.lanes`): create and start lanes, name their
+branches, see which ports are in use, reload, stop, reset or remove a lane, and copy a ready-made note
+that tells another agent to work in a lane instead of the main checkouts.
 
-## Adding components
+It only runs `semoss-env` and the two setup scripts for you. It never starts, stops or changes the
+main server on :9090.
 
-To add components to your app, run the following command:
+## Run it
 
 ```bash
-npx shadcn@latest add button
+pnpm dev
 ```
 
-This will place the ui components in the `components` directory.
+Then open http://localhost:3000. The server listens on this Mac only (127.0.0.1).
 
-## Using components
+- A different lanes folder: `LANES_ROOT=/path/to/.lanes pnpm dev`
+- Each button click is one job. Its record and output are kept in `<lanes folder>/ui-jobs`
+  (the newest 40). Jobs keep running if this server restarts.
 
-To use the components in your app, import them as follows:
+## Try it without touching real lanes
 
-```tsx
-import { Button } from "@/components/ui/button";
+```bash
+pnpm demo
 ```
+
+Opens the same page on http://localhost:3210 against a throwaway folder (`.demo/`, rebuilt on every
+start) with a stand-in for `semoss-env`. The page says "Demo data" at the top. To see failures, create
+a lane that starts from `origin/broken-build`, or from a branch that does not exist.
+
+## Checks
+
+```bash
+pnpm test
+```
+
+```bash
+pnpm typecheck
+```
+
+## Where things are
+
+- `lib/lanes/logic.ts`: the rules (names, branch names, the exact command for each request). Tested.
+- `lib/lanes/probes.ts`: everything read from the machine (processes, ports, git, Postgres).
+- `lib/lanes/jobs.ts`, `job-runner.mjs`: running commands and keeping their output.
+- `lib/lanes/state.ts`: the page's picture of the lanes. `lib/lanes/guard.ts`: only this Mac's own
+  pages may call the API.
+- `components/lanes/`: the page. `components/ui/`: shadcn-style parts, written by hand because the
+  registry could not be reached; `npx shadcn@latest add <name>` can replace them later.

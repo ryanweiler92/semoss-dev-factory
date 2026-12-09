@@ -1,0 +1,162 @@
+// Builds the page's whole picture: which lanes exist, what each is doing, what is free.
+import fs from "node:fs"
+import path from "node:path"
+
+import { CLI, DEMO, ENVS_DIR, LANES_ROOT, kit } from "./config"
+import { listJobs } from "./jobs"
+import { type ControllerState, type JobSummary, type Lane, type RepoInfo, type RepoKey, type RepoName, SLOTS, slotPorts, tomcatRunning } from "./logic"
+import { probes } from "./probes"
+
+// `git status` in a checkout the size of Semoss takes about a second, and the page asks every few seconds.
+const cache = new Map<string, { at: number; value: Promise<unknown> }>()
+function cached<T>(key: string, ms: number, read: () => Promise<T>): Promise<T> {
+  const now = Date.now()
+  const hit = cache.get(key)
+  if (hit && now - hit.at < ms) return hit.value as Promise<T>
+  for (const [old, entry] of cache) if (now - entry.at > 60_000) cache.delete(old)
+  const value = read()
+  cache.set(key, { at: now, value })
+  return value
+}
+
+const readText = (name: string) => {
+  try {
+    return fs.readFileSync(name, "utf8")
+  } catch {
+    return ""
+  }
+}
+
+export function listTasks(): string[] {
+  try {
+    return fs.readdirSync(ENVS_DIR).filter((name) => fs.existsSync(path.join(ENVS_DIR, name, "env.json")))
+  } catch {
+    return []
+  }
+}
+
+// The parts of semoss-env's env.json this page shows.
+type Meta = {
+  mode?: string
+  provisioned?: boolean
+  slot?: number | null
+  dbMode?: string
+  postgresDb?: string
+  redis?: boolean
+  withScheduler?: boolean
+  createdAt?: string
+  repos?: Partial<Record<RepoName, { path: string; managed?: boolean; branchCreated?: string | null }>>
+}
+
+async function readLane(task: string, ps: string | null, job: JobSummary | null, constants: Record<string, string>): Promise<Lane | null> {
+  const dir = path.join(ENVS_DIR, task)
+  let meta: Meta
+  try {
+    meta = JSON.parse(fs.readFileSync(path.join(dir, "env.json"), "utf8"))
+  } catch {
+    return null // being written or removed right now; it is back on the next read
+  }
+  const full = meta.mode === "full"
+  const slot = meta.slot ? Number(meta.slot) : null
+  const tomcat = path.join(dir, "tomcat")
+  const running = full && ps !== null && fs.existsSync(tomcat) && tomcatRunning(ps, fs.realpathSync(tomcat))
+  const ready = running && slot !== null && (await probes.ready(slotPorts(slot).http))
+  const state: Lane["state"] = !full ? "ui-only" : !meta.provisioned ? "unfinished" : ps === null ? "unknown" : ready ? "ready" : running ? "starting" : "stopped"
+
+  const mainCheckouts: Record<RepoName, string | undefined> = { Semoss: constants.BASE_SEMOSS, Monolith: constants.BASE_MONOLITH, SemossWeb: constants.BASE_SEMOSSWEB }
+  const repos = await Promise.all(
+    (["Semoss", "Monolith", "SemossWeb"] as const).flatMap((name) => {
+      const info = meta.repos?.[name]
+      if (!info) return []
+      const role: RepoInfo["role"] = info.branchCreated ? "branch" : info.managed ? "build-copy" : info.path === mainCheckouts[name] ? "main" : "attached"
+      // the main checkout is not this lane's business; a finished command means the cached answer may be stale
+      const git = role === "main" ? { branch: "", dirty: false } : cached(`git:${info.path}:${job?.id}:${job?.status}`, 20_000, () => probes.git(info.path))
+      return [Promise.resolve(git).then((found): RepoInfo => ({ name, path: info.path, role, ...found }))]
+    })
+  )
+
+  const links: Lane["links"] = []
+  // What this lane's Tomcat serves as /SemossWeb: semoss-env points it at the main build while the lane's own has none.
+  const docBase = readText(path.join(tomcat, "conf/Catalina/localhost/SemossWeb.xml")).match(/docBase="([^"]+)"/)?.[1]
+  const ownWeb = repos.find((repo) => repo.name === "SemossWeb" && repo.role !== "main")
+  if (state === "ready" && slot !== null && docBase) {
+    const { http, https } = slotPorts(slot)
+    const built = (pkg: string) => fs.existsSync(path.join(docBase, "packages", pkg, "dist/index.html"))
+    if (built("client")) links.push({ label: "Client", url: `http://${task}.localhost:${http}/SemossWeb/packages/client/dist/` })
+    if (built("collaboration") && constants.MS_HOST)
+      links.push({ label: "Collaboration", url: `https://${constants.MS_HOST}:${https}/SemossWeb/packages/collaboration/dist/#/login` })
+    if (built("playground")) links.push({ label: "Playground", url: `http://${task}.localhost:${http}/SemossWeb/packages/playground/dist/` })
+  }
+
+  return {
+    task,
+    mode: full ? "full" : "ui-only",
+    state,
+    slot,
+    db: meta.postgresDb ?? "",
+    dbShared: meta.dbMode === "shared",
+    redis: meta.redis !== false,
+    scheduler: meta.withScheduler === true,
+    createdAt: meta.createdAt ?? "",
+    dir,
+    repos,
+    links,
+    servesMainWeb: Boolean(full && ownWeb && docBase && docBase !== ownWeb.path),
+    job,
+  }
+}
+
+export async function readState(): Promise<ControllerState> {
+  const { found, branchFlag, constants } = kit()
+  const jobs = listJobs() // newest first
+  const latest = (match: (job: JobSummary) => boolean) => jobs.find(match) ?? null
+  const templateJob = latest((job) => job.action === "setup-template-db")
+
+  const [ps, mainUp, postgres] = await Promise.all([
+    probes.ps(),
+    probes.mainUp(),
+    cached(`postgres:${templateJob?.id}:${templateJob?.status}`, 30_000, () => probes.postgres(constants)),
+  ])
+  const lanes = (await Promise.all(listTasks().map((task) => readLane(task, ps, latest((job) => job.lane === task), constants))))
+    .filter((lane) => lane !== null)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+
+  const exists = new Set(lanes.map((lane) => lane.task))
+  const stillNews = (job: JobSummary) => job.status === "running" || (job.status !== "done" && Date.now() - Date.parse(job.endedAt ?? job.startedAt) < 15 * 60_000)
+  const strayJobs = jobs.filter((job, index) => job.lane !== null && !exists.has(job.lane) && jobs.findIndex((other) => other.lane === job.lane) === index && stillNews(job))
+
+  const problems: string[] = []
+  if (!found) problems.push(`The lane tool was not found at ${CLI}. Set LANES_ROOT to your .lanes folder and restart this server.`)
+  else if (ps === null) problems.push("This server cannot read the list of running processes, so it cannot tell which lanes are running.")
+
+  let runtimeBase: string | null = null
+  try {
+    runtimeBase = fs.statSync(path.join(LANES_ROOT, "runtime-base")).mtime.toISOString()
+  } catch {}
+
+  return {
+    root: LANES_ROOT,
+    cli: CLI,
+    demo: DEMO,
+    toolFound: found,
+    branchFlag,
+    problems,
+    mainUp,
+    slots: SLOTS.map((slot) => ({
+      slot,
+      http: slotPorts(slot).http,
+      lane: lanes.find((lane) => lane.slot === slot && (lane.state === "ready" || lane.state === "starting"))?.task ?? null,
+    })),
+    lanes,
+    strayJobs,
+    setup: { runtimeBase, postgres, runtimeBaseJob: latest((job) => job.action === "setup-runtime-base"), templateJob },
+  }
+}
+
+/** Branch names per repo, for the "start from" suggestions and the "already exists" hint. */
+export async function readRefs(): Promise<Record<RepoKey, string[]>> {
+  const { constants } = kit()
+  const read = (repo: string | undefined) => (repo ? probes.refs(repo) : Promise.resolve([]))
+  const [semoss, monolith, web] = await Promise.all([read(constants.BASE_SEMOSS), read(constants.BASE_MONOLITH), read(constants.BASE_SEMOSSWEB)])
+  return { semoss, monolith, web }
+}
