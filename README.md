@@ -4,7 +4,8 @@ A page for the lanes kit (`~/Documents/SEMOSS/workspace/.lanes`): create and sta
 branches, see which ports are in use, reload, stop, reset or remove a lane, follow a lane's server logs
 live, and send another agent to a lane with one line.
 
-It only runs `semoss-env` and the two setup scripts for you. It never starts, stops or changes the
+It only runs `semoss-env` and the two setup scripts for you. Those live in [`kit/`](kit/README.md); install them
+into your lanes folder with `kit/install.sh <lanes folder>`. It never starts, stops or changes the
 main server on :9090. The only files it writes are its own, both in the lanes folder: the job records
 in `ui-jobs` and the lanes' agent instructions in `agent-instructions`.
 
@@ -55,6 +56,7 @@ pnpm typecheck
 
 ## Where things are
 
+- `kit/`: the lane tool itself, its Tomcat helper and setup scripts. Machine settings: `<lanes folder>/lanes.env`.
 - `lib/lanes/logic.ts`: the rules (names, branch names, the exact command for each request). Tested.
 - `lib/lanes/probes.ts`: everything read from the machine (processes, ports, git, Postgres).
 - `lib/lanes/jobs.ts`, `job-runner.mjs`: running commands and keeping their output.

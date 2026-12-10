@@ -1,0 +1,1660 @@
+#!/usr/bin/env python3
+"""semoss-env: Manage parallel local SEMOSS development lanes on macOS."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+def _lanes_root() -> Path:
+    # LANES_ROOT wins; else the folder above bin/, keeping symlinks so .lanes/bin/semoss-env -> kit still means .lanes
+    env_root = os.environ.get("LANES_ROOT")
+    if env_root:
+        return Path(env_root).expanduser().absolute()
+    return Path(os.path.abspath(sys.argv[0])).parent.parent
+
+
+def _read_lanes_env(path: Path) -> dict[str, str]:
+    # KEY=value lines, # comments, optional quotes; never executed
+    out: dict[str, str] = {}
+    if not path.exists():
+        return out
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        out[key.strip()] = os.path.expanduser(val)
+    return out
+
+
+def _on_path(name: str, fallback: str) -> Path:
+    found = shutil.which(name)
+    return Path(found) if found else Path(fallback)
+
+
+def _java_home(version: str) -> str:
+    # macOS: ask java_home for that JDK; elsewhere set LANE_JAVA_HOME
+    if not Path("/usr/libexec/java_home").exists():
+        return ""
+    res = subprocess.run(["/usr/libexec/java_home", "-v", version], capture_output=True, text=True)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+LANES_ROOT = _lanes_root()
+LANES_ENV = LANES_ROOT / "lanes.env"
+CONFIG = _read_lanes_env(LANES_ENV)
+if not CONFIG.get("WS"):
+    sys.exit(f"ERROR: WS is not set in {LANES_ENV}. Run kit/install.sh <lanes root> or copy kit/lanes.env.example there.")
+WORKSPACE = Path(CONFIG["WS"])
+ENVS_DIR = LANES_ROOT / "envs"
+RUNTIME_BASE = LANES_ROOT / "runtime-base"
+LANE_TOMCAT = LANES_ROOT / "bin" / "lane-tomcat.sh"
+GLOBAL_LOCK = LANES_ROOT / ".lanes.lock"
+PROXIES_DIR = LANES_ROOT / "ui-proxies"
+
+TOMCAT_HOME = Path(CONFIG.get("TOMCAT_DIR") or WORKSPACE / "apache-tomcat-11.0.24")
+BASE_SEMOSS = WORKSPACE / "Semoss"
+BASE_MONOLITH = WORKSPACE / "Monolith"
+BASE_SEMOSSWEB = TOMCAT_HOME / "webapps" / "SemossWeb"
+
+# blank in lanes.env = whatever is on PATH, then the usual install spot
+MVN_BIN = Path(CONFIG["MAVEN_HOME"]) / "bin" / "mvn" if CONFIG.get("MAVEN_HOME") else _on_path("mvn", "/opt/maven/bin/mvn")
+PG_BIN = Path(CONFIG["PG_BIN"]) if CONFIG.get("PG_BIN") else _on_path("psql", "/usr/lib/postgresql/17/bin/psql").parent
+REDIS_BIN = Path(CONFIG.get("REDIS_BIN") or _on_path("redis-server", "/usr/bin/redis-server"))
+REDIS_CLI = Path(CONFIG.get("REDIS_CLI") or _on_path("redis-cli", "/usr/bin/redis-cli"))
+RG_BIN = Path(CONFIG.get("RG_BIN") or _on_path("rg", "/usr/bin/rg"))
+PNPM_1218_LAUNCHER = Path(CONFIG.get("PNPM_BIN") or Path.home() / "Library/pnpm/.tools/pnpm/12.18.0/bin/pnpm")
+# Java versions lane Tomcats accept, first = the one looked up when LANE_JAVA_HOME is blank
+LANE_JAVA_VERSIONS = (CONFIG.get("LANE_JAVA_VERSIONS") or "25").split()
+LANE_JAVA_HOME = CONFIG.get("LANE_JAVA_HOME") or _java_home(LANE_JAVA_VERSIONS[0])
+# where make-runtime-base.sh takes the live RDF_Map.prop and social.properties from
+RUNTIME_CONFIG_DIR = Path(CONFIG.get("RUNTIME_CONFIG_DIR") or BASE_SEMOSS)
+
+# host the SSO redirect URIs are registered for
+MS_HOST = CONFIG.get("SSO_HOST") or "localhost"
+PG_TEMPLATE = "semoss_template"
+DEFAULT_JVM_OPTS = "-Xms512m -Xmx2g -XX:+UseG1GC -XX:G1PeriodicGCInterval=60000"
+
+VALID_TASK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+RESERVED_TASKS = {"template", "postgres", "baseline", "main", "default", "admin", "system", "self", "0"}
+PROTECTED_DBS = {"postgres", PG_TEMPLATE, "template0", "template1"}
+TEXT_PATCH_EXTS = {".smss", ".json", ".properties", ".prop", ".xml"}
+PG_EXACT_URL_RE = re.compile(r"localhost:5432/postgres(?=$|[/?&;\s])")
+
+VITE_BASE_PORTS = {
+    "client": 5173,
+    "playground": 5174,
+    "terminal": 5175,
+    "browser-automation": 5176,
+    "auditlog": 5177,
+    "automation": 5179,
+    "collaboration": 5180,
+}
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"ERROR: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+@contextlib.contextmanager
+def global_lock():
+    LANES_ROOT.mkdir(parents=True, exist_ok=True)
+    with GLOBAL_LOCK.open("w") as f:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Waiting for another semoss-env operation to release slot lock...")
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None,
+        check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+    full_env = os.environ.copy()
+    if env:
+        full_env.update(env)
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=full_env,
+        check=check,
+        text=True,
+        capture_output=capture,
+    )
+
+
+def validate_task(task: str) -> str:
+    if not VALID_TASK_RE.match(task):
+        die("Task name must match ^[a-z0-9][a-z0-9_-]{0,31}$ (lowercase letters, digits, '-' or '_').")
+    if task in RESERVED_TASKS:
+        die(f"Task name '{task}' is reserved.")
+    return task
+
+
+def env_dir(task: str) -> Path:
+    validate_task(task)
+    base = ENVS_DIR.resolve()
+    target = (ENVS_DIR / task).resolve()
+    if target.parent != base:
+        die(f"Invalid lane path for '{task}'.")
+    return target
+
+
+def norm_id(task: str) -> str:
+    return re.sub(r"[^a-z0-9_]", "_", task.lower())
+
+
+def cookie_name(task: str) -> str:
+    return f"monolith_{norm_id(task)}"
+
+
+def pg_db_name(task: str) -> str:
+    return f"semoss_{norm_id(task)}"
+
+
+def slot_ports(slot: int) -> dict[str, int]:
+    return {
+        "http": 9090 + 100 * slot,
+        "https": 8443 + 100 * slot,
+        "debug": 8000 + 100 * slot,
+        "shutdown": 8006 + 100 * slot,
+        "redis": 6379 + slot,
+        "lowPort": 16000 + 200 * slot,
+        "highPort": 16199 + 200 * slot,
+    }
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_tree(root: Path) -> str:
+    h = hashlib.sha256()
+    if not root.exists():
+        return ""
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            rel = str(p.relative_to(root))
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(sha256_file(p).encode("ascii"))
+            h.update(b"\n")
+    return h.hexdigest()
+
+
+def collect_class_inventory(semoss_classes: Path, monolith_classes: Path) -> set[str]:
+    inv: set[str] = set()
+    for prefix, root in (("S:", semoss_classes), ("M:", monolith_classes)):
+        if not root.is_dir():
+            continue
+        for p in root.rglob("*.class"):
+            inv.add(prefix + str(p.relative_to(root)))
+    return inv
+
+
+def load_class_inventory(task: str) -> set[str]:
+    p = env_dir(task) / "tomcat" / "deployed-classes.txt"
+    if not p.exists():
+        return set()
+    return {line.strip() for line in p.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+
+def save_class_inventory(task: str, inv: set[str]) -> None:
+    p = env_dir(task) / "tomcat" / "deployed-classes.txt"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".txt.tmp")
+    tmp.write_text("\n".join(sorted(inv)) + "\n", encoding="utf-8")
+    tmp.rename(p)
+
+
+def git_info(repo: Path) -> dict[str, object]:
+    if not repo.exists():
+        return {"path": str(repo), "branch": "missing", "sha": "", "fullSha": "", "dirty": False}
+    sha = run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], capture=True, check=False).stdout.strip()
+    full_sha = run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture=True, check=False).stdout.strip()
+    branch = run(["git", "-C", str(repo), "branch", "--show-current"], capture=True, check=False).stdout.strip()
+    if not branch:
+        branch = f"detached@{sha}"
+    porcelain = run(["git", "-C", str(repo), "status", "--porcelain"], capture=True, check=False).stdout.strip()
+    return {"path": str(repo), "branch": branch, "sha": sha, "fullSha": full_sha, "dirty": bool(porcelain)}
+
+
+def hash_paths_diff(repo: Path, paths: list[str]) -> tuple[str, bool]:
+    existing = [p for p in paths if (repo / p).exists()]
+    if not existing:
+        return "", False
+    diff_res = run(["git", "-C", str(repo), "diff", "HEAD", "--", *existing], capture=True, check=False)
+    untracked_res = run(["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard", "--", *existing],
+                        capture=True, check=False)
+    h = hashlib.sha256()
+    h.update(diff_res.stdout.encode("utf-8", errors="replace"))
+    untracked_files = sorted(f for f in untracked_res.stdout.splitlines() if f.strip())
+    for rel in untracked_files:
+        p = repo / rel
+        if p.is_file():
+            h.update(rel.encode("utf-8"))
+            h.update(sha256_file(p).encode("ascii"))
+    return h.hexdigest(), bool(diff_res.stdout.strip() or untracked_files)
+
+
+def java_source_fingerprint(repo: Path) -> dict[str, object]:
+    info = git_info(repo)
+    src_hash, src_dirty = hash_paths_diff(repo, ["src"])
+    wc_hash, wc_dirty = hash_paths_diff(repo, ["WebContent"])
+    pom_hash = sha256_file(repo / "pom.xml") if (repo / "pom.xml").exists() else ""
+
+    status_out = run(["git", "-C", str(repo), "status", "--porcelain", "--", "src"], capture=True, check=False).stdout
+    uncommitted_del_or_ren = any(
+        len(line) >= 2 and any(c in ("D", "R") for c in line[:2]) and ".java" in line
+        for line in status_out.splitlines()
+    )
+    return {
+        "path": str(repo),
+        "fullSha": info.get("fullSha", ""),
+        "sha": info.get("sha", ""),
+        "branch": info.get("branch", ""),
+        "dirty": bool(src_dirty or wc_dirty),
+        "sourceHash": f"{info.get('fullSha', '')}:{src_hash}",
+        "webContentHash": f"{info.get('fullSha', '')}:{wc_hash}",
+        "pomHash": pom_hash,
+        "uncommittedDelOrRen": uncommitted_del_or_ren,
+    }
+
+
+def load_meta(task: str) -> dict:
+    p = env_dir(task) / "env.json"
+    if not p.exists():
+        die(f"Unknown lane '{task}'. Run `semoss-env status` to list lanes.")
+    return json.loads(p.read_text())
+
+
+def save_meta(task: str, meta: dict) -> None:
+    p = env_dir(task) / "env.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(meta, indent=2) + "\n")
+    tmp.rename(p)
+
+
+def all_tasks() -> list[str]:
+    if not ENVS_DIR.exists():
+        return []
+    return sorted(d.name for d in ENVS_DIR.iterdir() if d.is_dir() and (d / "env.json").exists())
+
+
+def ps_processes() -> list[tuple[int, str]]:
+    res = run(["/bin/ps", "-axww", "-o", "pid=,args="], capture=True, check=False)
+    if res.returncode != 0:
+        die("Cannot inspect running processes via /bin/ps (refusing to guess state).")
+    out: list[tuple[int, str]] = []
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            out.append((int(parts[0]), parts[1]))
+    return out
+
+
+def tomcat_pid_for(base: Path) -> int | None:
+    base_real = str(base.resolve())
+    marker = f"-Dcatalina.base={base_real}"
+    matches: list[int] = []
+    for pid, args in ps_processes():
+        if "org.apache.catalina.startup.Bootstrap" in args:
+            idx = args.find(marker)
+            if idx != -1:
+                end = idx + len(marker)
+                if end == len(args) or args[end].isspace():
+                    matches.append(pid)
+    if len(matches) > 1:
+        die(f"Multiple Tomcat JVMs match {base_real}: {matches}")
+    return matches[0] if matches else None
+
+
+def redis_pid_for(task: str, port: int | None = None) -> int | None:
+    pidfile = env_dir(task) / "runtime" / "redis" / "redis.pid"
+    if not pidfile.exists():
+        return None
+    try:
+        pid = int(pidfile.read_text().strip())
+    except ValueError:
+        return None
+    for proc_pid, args in ps_processes():
+        if proc_pid == pid:
+            if "redis-server" not in args:
+                return None
+            if port is not None and f":{port}" not in args and f"--port {port}" not in args:
+                return None
+            return pid
+    return None
+
+
+def port_is_listening(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.25)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def active_slots(exclude_task: str | None = None) -> set[int]:
+    used: set[int] = set()
+    for t in all_tasks():
+        if t == exclude_task:
+            continue
+        m = load_meta(t)
+        if m.get("mode") != "full":
+            continue
+        s = m.get("slot")
+        if not s:
+            continue
+        si = int(s)
+        ports = slot_ports(si)
+        if tomcat_pid_for(env_dir(t) / "tomcat") or redis_pid_for(t, ports["redis"]):
+            used.add(si)
+    return used
+
+
+def find_free_slot(exclude_task: str | None = None, preferred: int | None = None) -> int | None:
+    used = active_slots(exclude_task=exclude_task)
+    if preferred is not None:
+        if preferred not in (1, 2, 3):
+            die("Slot must be 1, 2, or 3 (matching Entra redirect URIs :8543, :8643, :8743).")
+        return preferred if preferred not in used else None
+    for candidate in (1, 2, 3):
+        if candidate not in used:
+            return candidate
+    return None
+
+
+def pick_free_vite_port(pkg: str, start_offset: int) -> int:
+    base = VITE_BASE_PORTS.get(pkg, 5173)
+    for step in range(start_offset, start_offset + 20):
+        candidate = base + 100 * step
+        if not port_is_listening(candidate):
+            return candidate
+    die(f"Could not find a free Vite port for package '{pkg}'.")
+    return base + 100
+
+
+def assert_safe_db_name(db_name: str) -> None:
+    if db_name in PROTECTED_DBS or not db_name.startswith("semoss_"):
+        die(f"Refusing destructive Postgres action on protected database '{db_name}'.")
+
+
+def drop_pg_db(db_name: str) -> None:
+    assert_safe_db_name(db_name)
+    run([str(PG_BIN / "psql"), "-h", "localhost", "-U", "postgres", "-c",
+         f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}';"],
+        check=True, capture=True)
+    run([str(PG_BIN / "dropdb"), "--if-exists", "-h", "localhost", "-U", "postgres", db_name], check=True)
+
+
+def create_pg_db(db_name: str, allow_recreate: bool = False) -> None:
+    assert_safe_db_name(db_name)
+    exists = run(
+        [str(PG_BIN / "psql"), "-h", "localhost", "-U", "postgres", "-tAc",
+         f"SELECT 1 FROM pg_database WHERE datname = '{db_name}';"],
+        capture=True, check=True,
+    ).stdout.strip()
+    if exists == "1":
+        if not allow_recreate:
+            die(f"Postgres DB '{db_name}' already exists (refusing to adopt unowned database). Drop it manually or pick another lane name.")
+        drop_pg_db(db_name)
+
+    tpl_exists = run(
+        [str(PG_BIN / "psql"), "-h", "localhost", "-U", "postgres", "-tAc",
+         f"SELECT 1 FROM pg_database WHERE datname = '{PG_TEMPLATE}';"],
+        capture=True, check=True,
+    ).stdout.strip()
+    t0 = time.monotonic()
+    if tpl_exists == "1":
+        print(f"Cloning Postgres DB '{db_name}' from '{PG_TEMPLATE}'...")
+        run([str(PG_BIN / "createdb"), "-h", "localhost", "-U", "postgres", "-T", PG_TEMPLATE, db_name], check=True)
+    else:
+        tmp_db = f"_semoss_tmp_{os.getpid()}_{int(time.time())}"
+        print(f"Cloning Postgres DB '{db_name}' via atomic pg_dump from 'postgres'...")
+        run([str(PG_BIN / "createdb"), "-h", "localhost", "-U", "postgres", tmp_db], check=True)
+        try:
+            dump = subprocess.Popen(
+                [str(PG_BIN / "pg_dump"), "-h", "localhost", "-U", "postgres", "postgres"],
+                stdout=subprocess.PIPE,
+            )
+            load = subprocess.Popen(
+                [str(PG_BIN / "psql"), "-q", "-v", "ON_ERROR_STOP=1", "-h", "localhost", "-U", "postgres", "-d", tmp_db],
+                stdin=dump.stdout, stdout=subprocess.DEVNULL,
+            )
+            assert dump.stdout is not None
+            dump.stdout.close()
+            load.wait()
+            dump.wait()
+            if dump.returncode != 0 or load.returncode != 0:
+                raise RuntimeError(f"pg_dump={dump.returncode}, psql={load.returncode}")
+            run([str(PG_BIN / "psql"), "-h", "localhost", "-U", "postgres", "-c",
+                 f'ALTER DATABASE "{tmp_db}" RENAME TO "{db_name}";'], check=True, capture=True)
+        except Exception as exc:
+            run([str(PG_BIN / "dropdb"), "--if-exists", "-h", "localhost", "-U", "postgres", tmp_db], check=False)
+            die(f"Failed cloning postgres into '{db_name}': {exc}")
+    print(f"Postgres DB '{db_name}' ready in {time.monotonic() - t0:.1f}s.")
+
+
+def clone_runtime(task: str, with_rooms: bool = False) -> None:
+    if not RUNTIME_BASE.exists():
+        die(f"Golden runtime base missing at {RUNTIME_BASE}.")
+    runtime = env_dir(task) / "runtime"
+    if runtime.exists():
+        shutil.rmtree(runtime)
+    runtime.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    for item in sorted(RUNTIME_BASE.iterdir()):
+        if item.name == "room" and not with_rooms:
+            (runtime / "room").mkdir(exist_ok=True)
+            continue
+        run(["cp", "-cR", str(item), str(runtime / item.name)], check=True)
+    (runtime / "redis").mkdir(exist_ok=True)
+
+    # Rewrite absolute references to primary Semoss checkout across cloned text configs (fast rg scan, pruned walk fallback)
+    old_home = str(BASE_SEMOSS)
+    new_home = str(runtime)
+    t_rw = time.monotonic()
+    candidates: list[Path] = []
+    if RG_BIN.exists():
+        rg_res = run(
+            [str(RG_BIN), "-l", "-F", "--no-ignore", "--max-filesize", "2M",
+             "-g", "!node_modules/**", "-g", "!.git/**",
+             "-g", "*.{smss,json,properties,prop,xml}", old_home, str(runtime)],
+            capture=True, check=False,
+        )
+        if rg_res.returncode in (0, 1):
+            candidates = [Path(line) for line in rg_res.stdout.splitlines() if line.strip()]
+    else:
+        skip_dirs = {"node_modules", ".git", "target", "dist", "build", "__pycache__", ".venv", "venv"}
+        for dirpath, dirnames, filenames in os.walk(runtime, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            for fn in filenames:
+                p = Path(dirpath) / fn
+                if p.suffix.lower() in TEXT_PATCH_EXTS and not p.is_symlink():
+                    try:
+                        if p.stat().st_size <= 2 * 1024 * 1024:
+                            candidates.append(p)
+                    except OSError:
+                        pass
+
+    rewritten = 0
+    for p in candidates:
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        if old_home.encode("utf-8") not in raw:
+            continue
+        text = raw.decode("utf-8", errors="surrogateescape")
+        updated = text.replace(old_home, new_home)
+        if updated != text:
+            p.write_bytes(updated.encode("utf-8", errors="surrogateescape"))
+            rewritten += 1
+    print(f"APFS-cloned runtime home in {time.monotonic() - t0:.1f}s (path rewrite: {time.monotonic() - t_rw:.1f}s, {rewritten} config files; rooms={'copied' if with_rooms else 'empty'}).")
+
+
+def symlink_tracked_semoss_dirs(task: str, meta: dict) -> None:
+    runtime = env_dir(task) / "runtime"
+    semoss_src = Path(meta["repos"]["Semoss"]["path"])
+    for name in ("py", "js"):
+        src = semoss_src / name
+        dst = runtime / name
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.exists():
+            shutil.rmtree(dst)
+        if src.exists():
+            dst.symlink_to(src)
+
+
+def render_initial_runtime_config(task: str, meta: dict) -> None:
+    """Render RDF_Map.prop, social.properties, and postgres .smss descriptors cleanly from runtime-base (used on new/reset-data)."""
+    runtime = env_dir(task) / "runtime"
+    ports = slot_ports(int(meta["slot"]))
+    db_name = meta["postgresDb"]
+    old_home = str(BASE_SEMOSS)
+
+    symlink_tracked_semoss_dirs(task, meta)
+
+    # RDF_Map.prop: point BaseFolder at lane runtime, keep NODE_ENV_DIR at shared primary node_env (so no symlink dirties worktrees)
+    rdf_text = (RUNTIME_BASE / "RDF_Map.prop").read_text(encoding="utf-8", errors="replace")
+    rdf_text = rdf_text.replace(old_home, str(runtime))
+    rdf_text = re.sub(r"(?m)^NODE_ENV_DIR\s+.*$", f"NODE_ENV_DIR {BASE_SEMOSS / 'js' / 'node_env'}", rdf_text)
+    # a venv inside the primary's py/ stays shared: the lane's fresh worktree has none
+    rdf_text = re.sub(r"(?m)^(PYTHONHOME\s+)" + re.escape(str(runtime)), rf"\g<1>{old_home}", rdf_text)
+    # always the lane's rendered social.properties, wherever the primary keeps its own
+    rdf_text = re.sub(r"(?m)^SOCIAL\s+.*$", f"SOCIAL\t{runtime / 'social.properties'}", rdf_text)
+    rdf_text = rdf_text.replace("http://localhost:9090/Monolith", f"http://localhost:{ports['http']}/Monolith")
+    if meta.get("redis", True):
+        rdf_text = re.sub(r"(?m)^REDIS_ENABLED\s*=?\s*\w+", "REDIS_ENABLED=true", rdf_text)
+        rdf_text = re.sub(r"(?m)^REDIS_PORT\s*=?\s*\d+", f"REDIS_PORT={ports['redis']}", rdf_text)
+    else:
+        rdf_text = re.sub(r"(?m)^REDIS_ENABLED\s*=?\s*\w+", "REDIS_ENABLED=false", rdf_text)
+    rdf_text = re.sub(r"(?m)^LOW_PORT\b.*\n?", "", rdf_text)
+    rdf_text = re.sub(r"(?m)^HIGH_PORT\b.*\n?", "", rdf_text)
+    rdf_text = re.sub(r"(?m)^SCHEDULER_FORCE_DISABLE\b.*\n?", "", rdf_text)
+    header = [f"LOW_PORT {ports['lowPort']}", f"HIGH_PORT {ports['highPort']}"]
+    if not meta.get("withScheduler", False):
+        header.append("SCHEDULER_FORCE_DISABLE true")
+    rdf_text = "\n".join(header) + "\n\n" + rdf_text
+    (runtime / "RDF_Map.prop").write_text(rdf_text, encoding="utf-8")
+
+    # social.properties
+    social_src = RUNTIME_BASE / "social.properties"
+    if social_src.exists():
+        stext = social_src.read_text(encoding="utf-8", errors="replace")
+        stext = stext.replace("http://localhost:9090/SemossWeb/", f"http://{task}.localhost:{ports['http']}/SemossWeb/")
+        stext = stext.replace("http://localhost:9090/Monolith/", f"http://{task}.localhost:{ports['http']}/Monolith/")
+        stext = stext.replace(f"https://{MS_HOST}:8443/", f"https://{MS_HOST}:{ports['https']}/")
+        (runtime / "social.properties").write_text(stext, encoding="utf-8")
+
+    # Patch ONLY descriptors whose JDBC database component is strictly `postgres` (exact match, won't touch postgres-dev/wealth_demo/etc.)
+    for base_smss in sorted((RUNTIME_BASE / "db").glob("*.smss")):
+        target_smss = runtime / "db" / base_smss.name
+        if not target_smss.exists():
+            continue
+        text = base_smss.read_text(encoding="utf-8", errors="replace").replace(old_home, str(runtime))
+        if PG_EXACT_URL_RE.search(text):
+            text = PG_EXACT_URL_RE.sub(f"localhost:5432/{db_name}", text)
+            text = re.sub(r"(?m)^(DATABASE\s+)postgres\s*$", rf"\g<1>{db_name}", text)
+        if base_smss.name in ("Collaboration.smss", "AuditLogs.smss"):
+            text = re.sub(r"(?m)^(POOL_MIN_SIZE\s+)\d+", r"\g<1>2", text)
+            text = re.sub(r"(?m)^(POOL_MAX_SIZE\s+)\d+", r"\g<1>12", text)
+        target_smss.write_text(text, encoding="utf-8")
+
+
+def rebind_runtime_slot(task: str, meta: dict, old_slot: int, new_slot: int) -> None:
+    """Update only slot-owned port lines in existing lane configs, preserving lane-local edits."""
+    runtime = env_dir(task) / "runtime"
+    old_p = slot_ports(old_slot)
+    new_p = slot_ports(new_slot)
+    symlink_tracked_semoss_dirs(task, meta)
+
+    rdf_path = runtime / "RDF_Map.prop"
+    if rdf_path.exists():
+        txt = rdf_path.read_text(encoding="utf-8", errors="replace")
+        txt = txt.replace(f"http://localhost:{old_p['http']}/Monolith", f"http://localhost:{new_p['http']}/Monolith")
+        txt = re.sub(r"(?m)^LOW_PORT\s+\d+", f"LOW_PORT {new_p['lowPort']}", txt)
+        txt = re.sub(r"(?m)^HIGH_PORT\s+\d+", f"HIGH_PORT {new_p['highPort']}", txt)
+        if meta.get("redis", True):
+            txt = re.sub(r"(?m)^REDIS_PORT\s*=?\s*\d+", f"REDIS_PORT={new_p['redis']}", txt)
+        rdf_path.write_text(txt, encoding="utf-8")
+
+    social_path = runtime / "social.properties"
+    if social_path.exists():
+        stxt = social_path.read_text(encoding="utf-8", errors="replace")
+        stxt = stxt.replace(f"http://{task}.localhost:{old_p['http']}/", f"http://{task}.localhost:{new_p['http']}/")
+        stxt = stxt.replace(f"https://{MS_HOST}:{old_p['https']}/", f"https://{MS_HOST}:{new_p['https']}/")
+        social_path.write_text(stxt, encoding="utf-8")
+
+
+def has_built_web_dist(web_root: Path) -> bool:
+    return any((web_root / "packages" / p / "dist" / "index.html").is_file() for p in ("client", "collaboration", "playground"))
+
+
+def resolved_static_web_root(meta: dict) -> Path:
+    lane_web = Path(meta["repos"]["SemossWeb"]["path"])
+    return lane_web if has_built_web_dist(lane_web) else BASE_SEMOSSWEB
+
+
+def configure_tomcat(task: str, meta: dict, use_overlay: bool | None = None) -> None:
+    tc = env_dir(task) / "tomcat"
+    conf = tc / "conf"
+    for sub in ("conf/Catalina/localhost", "logs", "temp", "work", "webapps", "releases", "staged-classes/semoss", "staged-classes/monolith"):
+        (tc / sub).mkdir(parents=True, exist_ok=True)
+    if not (conf / "web.xml").exists():
+        for item in (TOMCAT_HOME / "conf").iterdir():
+            if item.name == "Catalina":
+                continue
+            dst = conf / item.name
+            if item.is_dir():
+                shutil.copytree(item, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(item, dst)
+
+    ports = slot_ports(int(meta["slot"]))
+    sxml = (TOMCAT_HOME / "conf" / "server.xml").read_text(encoding="utf-8")
+    # shutdown port: whatever the primary uses (8005 or 8006 seen)
+    sxml = re.sub(r'(<Server\s+port=")\d+(")', rf'\g<1>{ports["shutdown"]}\g<2>', sxml, count=1)
+    for old, new in [
+        ('port="9090"', f'port="{ports["http"]}"'),
+        ('redirectPort="8443"', f'redirectPort="{ports["https"]}"'),
+        ('port="8443"', f'port="{ports["https"]}"'),
+        ('autoDeploy="true"', 'autoDeploy="false"'),
+    ]:
+        if old not in sxml:
+            die(f"Expected token '{old}' not found in primary server.xml; refusing to generate unsafe lane server.xml.")
+        sxml = sxml.replace(old, new)
+    sxml, removed_ctx = re.subn(r'\s*<Context\b[^>]*path="/Monolith"[^>]*/>', "", sxml)
+    if removed_ctx == 0 and 'path="/Monolith"' in sxml:
+        die("Failed to strip hardcoded /Monolith <Context> from primary server.xml.")
+    (conf / "server.xml").write_text(sxml, encoding="utf-8")
+
+    runtime = env_dir(task) / "runtime"
+    cname = cookie_name(task)
+    overlay_on = meta.get("useStagedOverlay", False) if use_overlay is None else use_overlay
+    resources_block = ""
+    if overlay_on:
+        resources_block = f"""
+  <Resources>
+    <PreResources className="org.apache.catalina.webresources.DirResourceSet"
+                  base="{tc}/staged-classes/monolith"
+                  webAppMount="/WEB-INF/classes"/>
+    <PreResources className="org.apache.catalina.webresources.DirResourceSet"
+                  base="{tc}/staged-classes/semoss"
+                  webAppMount="/WEB-INF/classes"/>
+  </Resources>"""
+    mxml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Context docBase="{tc}/releases/current"
+         path="/Monolith"
+         sessionCookieName="{cname}"
+         reloadable="false">
+  <Parameter name="RDF-MAP" value="{runtime}/RDF_Map.prop" override="false"/>
+  <Parameter name="file-upload" value="{runtime}" override="false"/>
+  <Parameter name="temp-file-upload" value="/tmp" override="false"/>
+  <Parameter name="log4jConfiguration" value="file:///{runtime}/log4j2.xml" override="false"/>{resources_block}
+</Context>
+"""
+    (conf / "Catalina" / "localhost" / "Monolith.xml").write_text(mxml, encoding="utf-8")
+
+    doc_web = resolved_static_web_root(meta)
+    wxml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Context docBase="{doc_web}"
+         path="/SemossWeb"
+         reloadable="false"/>
+"""
+    (conf / "Catalina" / "localhost" / "SemossWeb.xml").write_text(wxml, encoding="utf-8")
+
+    deployed_webxml = tc / "releases" / "current" / "WEB-INF" / "web.xml"
+    if deployed_webxml.exists():
+        wtxt = deployed_webxml.read_text(encoding="utf-8", errors="replace")
+        wtxt2 = re.sub(r"(<cookie-config>\s*<name>)[^<]+(</name>)", rf"\g<1>{cname}\g<2>", wtxt)
+        if wtxt2 != wtxt:
+            deployed_webxml.write_text(wtxt2, encoding="utf-8")
+
+
+def write_stamp(task: str, meta: dict) -> None:
+    tc = env_dir(task) / "tomcat"
+    ports = slot_ports(int(meta["slot"]))
+    deployed = meta.get("deployedBuild", {})
+    doc_web = resolved_static_web_root(meta)
+    stamp = {
+        "task": task,
+        "lane": int(meta["slot"]),
+        "httpPort": ports["http"],
+        "httpsPort": ports["https"],
+        "debugPort": ports["debug"],
+        "redisPort": ports["redis"] if meta.get("redis", True) else None,
+        "postgresDb": meta["postgresDb"],
+        "builtAt": deployed.get("builtAt", ""),
+        "resumedAt": meta.get("resumedAt", ""),
+        "warSha256": deployed.get("warSha256", ""),
+        "overlaySha256": deployed.get("overlaySha256", ""),
+        "reloadMode": deployed.get("reloadMode", "full-war"),
+        "servedStaticWeb": git_info(doc_web),
+        "repos": deployed.get("repos", {}),
+    }
+    stamp_path = tc / "releases" / "current" / "env-stamp.json"
+    if stamp_path.parent.exists():
+        stamp_path.write_text(json.dumps(stamp, indent=2) + "\n")
+
+
+def assert_not_primary_repo(repo: Path, label: str) -> None:
+    rp = repo.resolve()
+    if rp == BASE_SEMOSS.resolve() or rp == BASE_MONOLITH.resolve():
+        die(f"Refusing to run Maven inside primary checkout ({label}: {rp}). Side lanes must build only in dedicated worktrees.")
+
+
+def stage_full_war(task: str, meta: dict) -> tuple[dict, set[str]]:
+    semoss_src = Path(meta["repos"]["Semoss"]["path"])
+    monolith_src = Path(meta["repos"]["Monolith"]["path"])
+    assert_not_primary_repo(semoss_src, "Semoss")
+    assert_not_primary_repo(monolith_src, "Monolith")
+
+    s_fp = java_source_fingerprint(semoss_src)
+    m_fp = java_source_fingerprint(monolith_src)
+
+    ci_ver = f"0.0.1-{norm_id(task)}-SNAPSHOT"
+    common = [
+        f"-Dci.version={ci_ver}",
+        "-DskipTests", "-Dmaven.test.skip=true",
+        "-Denforcer.skip=true", "-Dlicense.skip=true", "-Djacoco.skip=true",
+    ]
+    t0 = time.monotonic()
+    print(f"Building clean Semoss ({ci_ver})...")
+    run([str(MVN_BIN), "-q", "-f", str(semoss_src / "pom.xml"), "clean", "install", *common], check=True)
+    t1 = time.monotonic()
+    print(f"Semoss installed in {t1 - t0:.1f}s. Building clean Monolith WAR ({ci_ver})...")
+    run([str(MVN_BIN), "-q", "-f", str(monolith_src / "pom.xml"), "clean", "package", *common], check=True)
+    t2 = time.monotonic()
+    print(f"Monolith WAR built in {t2 - t1:.1f}s (total {t2 - t0:.1f}s).")
+
+    war_file = monolith_src / "target" / f"monolith-{ci_ver}.war"
+    assembled = monolith_src / "target" / f"monolith-{ci_ver}"
+    if not assembled.is_dir():
+        die(f"Expected assembled webapp dir not found: {assembled}")
+
+    tc = env_dir(task) / "tomcat"
+    releases = tc / "releases"
+    releases.mkdir(parents=True, exist_ok=True)
+    nxt = releases / "next"
+    if nxt.exists():
+        shutil.rmtree(nxt)
+    run(["cp", "-cR", str(assembled), str(nxt)], check=True)
+
+    wxml = nxt / "WEB-INF" / "web.xml"
+    if wxml.exists():
+        cname = cookie_name(task)
+        txt = wxml.read_text(encoding="utf-8", errors="replace")
+        wxml.write_text(re.sub(r"(<cookie-config>\s*<name>)[^<]+(</name>)", rf"\g<1>{cname}\g<2>", txt), encoding="utf-8")
+
+    inv = collect_class_inventory(semoss_src / "target" / "classes", monolith_src / "target" / "classes")
+    build_info = {
+        "builtAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "warSha256": sha256_file(war_file) if war_file.exists() else "",
+        "overlaySha256": "",
+        "reloadMode": "full-war",
+        "repos": {
+            "Semoss": s_fp,
+            "Monolith": m_fp,
+            "SemossWebWorktree": git_info(Path(meta["repos"]["SemossWeb"]["path"])),
+        },
+    }
+    return build_info, inv
+
+
+def stage_fast_overlay(task: str, meta: dict) -> tuple[dict, set[str], bool]:
+    """Clean-compile BOTH repos incrementally so stale/deleted classes are caught; returns (build_info, inv, lost_classes)."""
+    semoss_src = Path(meta["repos"]["Semoss"]["path"])
+    monolith_src = Path(meta["repos"]["Monolith"]["path"])
+    assert_not_primary_repo(semoss_src, "Semoss")
+    assert_not_primary_repo(monolith_src, "Monolith")
+
+    s_fp = java_source_fingerprint(semoss_src)
+    m_fp = java_source_fingerprint(monolith_src)
+
+    ci_ver = f"0.0.1-{norm_id(task)}-SNAPSHOT"
+    common = [
+        "-o", "-q", f"-Dci.version={ci_ver}",
+        "-DskipTests", "-Dmaven.test.skip=true",
+        "-Denforcer.skip=true", "-Dlicense.skip=true", "-Djacoco.skip=true",
+    ]
+    t0 = time.monotonic()
+    print("Fast clean-compile: Semoss + Monolith...")
+    # Clean compile into target/classes catches removed nested classes and deleted untracked .java files
+    run([str(MVN_BIN), "-f", str(semoss_src / "pom.xml"), "clean", "compile", *common], check=True)
+    run([str(MVN_BIN), "-f", str(monolith_src / "pom.xml"), "clean", "compile", *common], check=True)
+    print(f"Clean compile succeeded in {time.monotonic() - t0:.1f}s.")
+
+    new_inv = collect_class_inventory(semoss_src / "target" / "classes", monolith_src / "target" / "classes")
+    prev_inv = load_class_inventory(task)
+    lost_classes = bool(prev_inv and (prev_inv - new_inv))
+    if lost_classes:
+        return {}, new_inv, True
+
+    tc = env_dir(task) / "tomcat"
+    nxt = tc / "staged-classes.next"
+    if nxt.exists():
+        shutil.rmtree(nxt)
+    nxt.mkdir(parents=True)
+    for key, src in (("semoss", semoss_src / "target" / "classes"), ("monolith", monolith_src / "target" / "classes")):
+        dst = nxt / key
+        if src.is_dir():
+            run(["cp", "-cR", str(src), str(dst)], check=True)
+        else:
+            dst.mkdir(parents=True)
+
+    prev_deployed = meta.get("deployedBuild", {})
+    build_info = {
+        "builtAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "warSha256": prev_deployed.get("warSha256", ""),
+        "overlaySha256": sha256_tree(nxt),
+        "reloadMode": "staged-overlay",
+        "repos": {
+            "Semoss": s_fp,
+            "Monolith": m_fp,
+            "SemossWebWorktree": git_info(Path(meta["repos"]["SemossWeb"]["path"])),
+        },
+    }
+    return build_info, new_inv, False
+
+
+def start_redis(task: str, port: int) -> bool:
+    """Start per-lane Redis; returns True if started by this call, False if already running."""
+    if redis_pid_for(task, port):
+        return False
+    if port_is_listening(port):
+        die(f"Redis port {port} is already occupied by another process.")
+    rdir = env_dir(task) / "runtime" / "redis"
+    rdir.mkdir(parents=True, exist_ok=True)
+    run([
+        str(REDIS_BIN),
+        "--bind", "127.0.0.1",
+        "--port", str(port),
+        "--dir", str(rdir),
+        "--appendonly", "yes",
+        "--daemonize", "yes",
+        "--pidfile", str(rdir / "redis.pid"),
+        "--logfile", str(rdir / "redis.log"),
+    ], check=True)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if redis_pid_for(task, port) and port_is_listening(port):
+            if REDIS_CLI.exists():
+                ping = run([str(REDIS_CLI), "-h", "127.0.0.1", "-p", str(port), "ping"], capture=True, check=False)
+                if ping.stdout.strip() == "PONG":
+                    return True
+            else:
+                return True
+        time.sleep(0.2)
+    stop_redis(task, port)
+    die(f"Redis for lane '{task}' failed to bind port {port}; see {rdir / 'redis.log'}")
+    return False
+
+
+def stop_redis(task: str, port: int | None = None) -> None:
+    pid = redis_pid_for(task, port)
+    pidfile = env_dir(task) / "runtime" / "redis" / "redis.pid"
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if not redis_pid_for(task, port):
+                break
+            time.sleep(0.2)
+        if redis_pid_for(task, port):
+            die(f"Redis PID {pid} for lane '{task}' did not exit after SIGTERM.")
+    if pidfile.exists():
+        pidfile.unlink()
+
+
+def stop_ui_proxies_for_backend(backend_task: str) -> None:
+    if not PROXIES_DIR.exists():
+        return
+    procs = dict(ps_processes())
+    for p in sorted(PROXIES_DIR.glob("*.json")):
+        try:
+            rec = json.loads(p.read_text())
+        except Exception:
+            p.unlink(missing_ok=True)
+            continue
+        pid = rec.get("pid")
+        if not isinstance(pid, int) or pid not in procs or "vite" not in procs[pid].lower():
+            p.unlink(missing_ok=True)
+            continue
+        if rec.get("backend") == backend_task:
+            print(f"Stopping Vite proxy PID {pid} targeting parked lane '{backend_task}'...")
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            p.unlink(missing_ok=True)
+
+
+def tomcat_env(task: str, meta: dict) -> dict[str, str]:
+    tc = env_dir(task) / "tomcat"
+    ports = slot_ports(int(meta["slot"]))
+    return {
+        "TOMCAT_BASE": str(tc),
+        "TOMCAT_HTTP_PORT": str(ports["http"]),
+        "TOMCAT_HTTPS_PORT": str(ports["https"]),
+        "TOMCAT_SHUTDOWN_PORT": str(ports["shutdown"]),
+        "TOMCAT_DEBUG_ADDRESS": f"127.0.0.1:{ports['debug']}",
+        "CATALINA_OPTS": os.environ.get("CATALINA_OPTS", DEFAULT_JVM_OPTS),
+        "LANES_ROOT": str(LANES_ROOT),
+        "TOMCAT_ROOT": str(TOMCAT_HOME),
+        "TOMCAT_JAVA_VERSIONS": " ".join(LANE_JAVA_VERSIONS),
+        **({"TOMCAT_JAVA_HOME": LANE_JAVA_HOME} if LANE_JAVA_HOME else {}),
+    }
+
+
+def stop_lane_processes(task: str, meta: dict) -> None:
+    stop_ui_proxies_for_backend(task)
+    tc = env_dir(task) / "tomcat"
+    slot = meta.get("slot")
+    ports = slot_ports(int(slot)) if slot else None
+    if tomcat_pid_for(tc):
+        if not ports:
+            die(f"Lane '{task}' has a live Tomcat PID but no recorded slot.")
+        res = run(["bash", str(LANE_TOMCAT), "stop"], env=tomcat_env(task, meta), check=False)
+        if res.returncode != 0 or tomcat_pid_for(tc):
+            die(f"Failed to stop Tomcat for lane '{task}'; refusing to continue.")
+    stop_redis(task, ports["redis"] if ports else None)
+
+
+def print_urls(task: str, meta: dict) -> None:
+    ports = slot_ports(int(meta["slot"]))
+    lane_web = Path(meta["repos"]["SemossWeb"]["path"])
+    doc_web = resolved_static_web_root(meta)
+    print("")
+    print(f"Lane '{task}' (Slot {meta['slot']}) is READY:")
+    if (doc_web / "packages/client/dist/index.html").is_file():
+        print(f"  Client:        http://{task}.localhost:{ports['http']}/SemossWeb/packages/client/dist/")
+    if (doc_web / "packages/playground/dist/index.html").is_file():
+        print(f"  Playground:    http://{task}.localhost:{ports['http']}/SemossWeb/packages/playground/dist/")
+    if (doc_web / "packages/collaboration/dist/index.html").is_file():
+        print(f"  Collaboration: https://{MS_HOST}:{ports['https']}/SemossWeb/packages/collaboration/dist/#/login")
+    if lane_web != doc_web:
+        print(f"  Note:          '{lane_web}' has no built dist/; static URLs above serve baseline SemossWeb. Use `semoss-env ui {task}` for live Vite HMR.")
+    print(f"  Stamp:         http://localhost:{ports['http']}/Monolith/env-stamp.json")
+    print(f"  JDWP Debug:    127.0.0.1:{ports['debug']}")
+    print(f"  Postgres DB:   {meta['postgresDb']} ({meta.get('dbMode')})  |  Redis: {ports['redis'] if meta.get('redis', True) else 'off'}")
+
+
+def ensure_no_id_collision(task: str) -> None:
+    target_db = pg_db_name(task)
+    target_cookie = cookie_name(task)
+    for other in all_tasks():
+        if pg_db_name(other) == target_db or cookie_name(other) == target_cookie:
+            die(f"Task '{task}' collides with existing lane '{other}' on normalized DB/cookie name ('{target_db}'). Pick a distinct name.")
+
+
+def ensure_no_backend_worktree_collision(path: Path, label: str) -> None:
+    rp = str(path.resolve())
+    for other in all_tasks():
+        om = load_meta(other)
+        if om.get("mode") != "full":
+            continue
+        other_p = om.get("repos", {}).get(label, {}).get("path")
+        if other_p and str(Path(other_p).resolve()) == rp:
+            die(f"{label} worktree '{rp}' is already attached to lane '{other}'. Use a separate worktree per backend lane.")
+
+
+def cmd_new(args: argparse.Namespace) -> None:
+    task = validate_task(args.task)
+    requested = {r.strip().lower() for r in args.repos.split(",") if r.strip()} if args.repos else set()
+    unknown = requested - {"semoss", "monolith", "web"}
+    if unknown:
+        die(f"Unknown repo(s) in --repos: {', '.join(sorted(unknown))}. Use semoss,monolith,web.")
+
+    # --branch names the lane branch (default lane/<task>)
+    lane_branch = args.branch or f"lane/{task}"
+    if args.branch:
+        if not requested:
+            die("--branch needs --repos: a named branch is only created in the repos you list.")
+        ref_ok = run(["git", "check-ref-format", f"refs/heads/{lane_branch}"], check=False, capture=True)
+        if ref_ok.returncode != 0 or lane_branch.startswith("-") or lane_branch == "HEAD":
+            die(f"'{lane_branch}' is not a valid git branch name.")
+
+    repo_specs = [
+        ("Semoss", "semoss", BASE_SEMOSS, args.semoss, args.mode == "full"),
+        ("Monolith", "monolith", BASE_MONOLITH, args.monolith, args.mode == "full"),
+        ("SemossWeb", "web", BASE_SEMOSSWEB, args.web, False),
+    ]
+
+    if args.fetch:
+        for name, key, base_repo, ext, req_wt in repo_specs:
+            if not ext and (key in requested or req_wt):
+                print(f"Fetching origin in {name}...")
+                run(["git", "-C", str(base_repo), "fetch", "origin"], check=True)
+
+    with global_lock():
+        if env_dir(task).exists():
+            die(f"Lane '{task}' already exists at {env_dir(task)}")
+        ensure_no_id_collision(task)
+
+        # Preflight ALL external paths, branches, refs, and slot availability BEFORE creating anything
+        for name, key, base_repo, ext, req_wt in repo_specs:
+            if ext:
+                p = Path(ext).expanduser().resolve()
+                if not p.exists():
+                    die(f"Provided path for {name} does not exist: {p}")
+                if args.mode == "full" and name in ("Semoss", "Monolith"):
+                    assert_not_primary_repo(p, name)
+                    ensure_no_backend_worktree_collision(p, name)
+            elif key in requested or req_wt:
+                ref_ok = run(["git", "-C", str(base_repo), "rev-parse", "--verify", "--quiet", f"{args.from_ref}^{{commit}}"], check=False)
+                if ref_ok.returncode != 0:
+                    die(f"Git ref '{args.from_ref}' not found in {name}.")
+                if key in requested:
+                    branch = lane_branch
+                    exists_br = run(["git", "-C", str(base_repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False)
+                    if exists_br.returncode == 0:
+                        die(f"Branch '{branch}' already exists in {name}. Delete it or choose a different task or branch name.")
+
+        slot = None
+        if args.mode == "full":
+            slot = find_free_slot(preferred=args.slot)
+            if slot is None:
+                die("No free side slot available (1..3). Park a running lane with `semoss-env down <task>` first.")
+
+        db_name = pg_db_name(task) if (args.mode == "full" and args.db == "isolated") else "postgres"
+        created_wts: list[tuple[Path, Path, str | None]] = []
+        repos: dict[str, dict] = {}
+        try:
+            src_dir = env_dir(task) / "src"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            for name, key, base_repo, ext, req_wt in repo_specs:
+                if ext:
+                    repos[name] = {"path": str(Path(ext).expanduser().resolve()), "managed": False, "branchCreated": None}
+                elif key in requested:
+                    wt = src_dir / name
+                    branch = lane_branch
+                    print(f"Creating {name} worktree ({branch}) at {wt} from {args.from_ref}...")
+                    run(["git", "-C", str(base_repo), "worktree", "add", "--no-track", "-b", branch, str(wt), args.from_ref], check=True)
+                    created_wts.append((base_repo, wt, branch))
+                    repos[name] = {"path": str(wt), "managed": True, "branchCreated": branch}
+                elif req_wt:
+                    wt = src_dir / name
+                    print(f"Creating detached {name} build worktree at {wt} from {args.from_ref} (keeps primary Eclipse checkout untouched)...")
+                    run(["git", "-C", str(base_repo), "worktree", "add", "--detach", str(wt), args.from_ref], check=True)
+                    created_wts.append((base_repo, wt, None))
+                    repos[name] = {"path": str(wt), "managed": True, "branchCreated": None}
+                else:
+                    repos[name] = {"path": str(base_repo), "managed": False, "branchCreated": None}
+
+            meta = {
+                "task": task,
+                "mode": args.mode,
+                "provisioned": False,
+                "slot": slot,
+                "dbMode": args.db,
+                "dbOwned": False,  # Flip True ONLY after create_pg_db succeeds!
+                "postgresDb": db_name,
+                "redis": args.redis == "on",
+                "withScheduler": args.with_scheduler,
+                "useStagedOverlay": False,
+                "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "repos": repos,
+                "deployedBuild": {},
+            }
+            save_meta(task, meta)
+        except BaseException:
+            # Clean unwind if worktree creation failed partway
+            for base_repo, wt, branch in reversed(created_wts):
+                run(["git", "-C", str(base_repo), "worktree", "remove", "--force", str(wt)], check=False)
+                if branch:
+                    run(["git", "-C", str(base_repo), "branch", "-d", branch], check=False)
+            if env_dir(task).exists():
+                shutil.rmtree(env_dir(task), ignore_errors=True)
+            raise
+
+    # Heavy provisioning runs outside the global slot lock so other lanes are not blocked
+    if args.mode == "ui-only":
+        with global_lock():
+            meta["provisioned"] = True
+            save_meta(task, meta)
+        web_path = Path(repos["SemossWeb"]["path"])
+        print(f"UI-only lane '{task}' created at {web_path}.")
+        if not (web_path / "node_modules").exists():
+            print("Note: install frontend deps once inside that worktree before running Vite:")
+            print(f'  cd "{web_path}" && sh ~/Library/pnpm/.tools/pnpm/12.18.0/bin/pnpm install --frozen-lockfile --filter "@semoss/collaboration..." --filter "@semoss/client..."')
+        print(f"Start Vite with: semoss-env ui {task} --package collaboration --backend 0")
+        return
+
+    clone_runtime(task, with_rooms=args.with_rooms)
+    if args.db == "isolated":
+        create_pg_db(db_name, allow_recreate=False)
+        with global_lock():
+            meta["dbOwned"] = True
+            save_meta(task, meta)
+    else:
+        print("WARNING: --db shared connects this lane to primary Postgres DB 'postgres' (read/write, including startup cleanup).")
+
+    render_initial_runtime_config(task, meta)
+    tc = env_dir(task) / "tomcat"
+    if args.no_build:
+        with global_lock():
+            meta["needsInitialBuild"] = True
+            meta["useStagedOverlay"] = False
+            configure_tomcat(task, meta, use_overlay=False)
+            meta["provisioned"] = True
+            save_meta(task, meta)
+        print(f"Lane '{task}' provisioned (--no-build; initial WAR will build on first `up` or `reload` after your edits).")
+        return
+
+    build_info, inv = stage_full_war(task, meta)
+    (tc / "releases" / "next").rename(tc / "releases" / "current")
+    save_class_inventory(task, inv)
+
+    with global_lock():
+        meta["needsInitialBuild"] = False
+        meta["deployedBuild"] = build_info
+        meta["useStagedOverlay"] = False
+        configure_tomcat(task, meta, use_overlay=False)
+        write_stamp(task, meta)
+        meta["provisioned"] = True
+        save_meta(task, meta)
+    print(f"Lane '{task}' provisioned. Start it with: semoss-env up {task}")
+
+
+def cmd_up(args: argparse.Namespace) -> None:
+    task = validate_task(args.task)
+    meta_check = load_meta(task)
+    tc_check = env_dir(task) / "tomcat"
+    if meta_check.get("mode") == "full" and meta_check.get("provisioned") and (
+        meta_check.get("needsInitialBuild") or not (tc_check / "releases" / "current").is_dir()
+    ):
+        print(f"Lane '{task}' has no initial WAR yet (--no-build); building clean WAR now...")
+        build_info, inv = stage_full_war(task, meta_check)
+        with global_lock():
+            m = load_meta(task)
+            rel_cur = tc_check / "releases" / "current"
+            if rel_cur.exists():
+                shutil.rmtree(rel_cur)
+            (tc_check / "releases" / "next").rename(rel_cur)
+            save_class_inventory(task, inv)
+            m["needsInitialBuild"] = False
+            m["deployedBuild"] = build_info
+            m["useStagedOverlay"] = False
+            save_meta(task, m)
+
+    with global_lock():
+        meta = load_meta(task)
+        if meta["mode"] != "full":
+            die(f"Lane '{task}' is ui-only. Run `semoss-env ui {task}` instead.")
+        if not meta.get("provisioned", False):
+            die(f"Lane '{task}' did not finish provisioning. Remove it with `semoss-env rm {task}` and recreate.")
+
+        tc = env_dir(task) / "tomcat"
+        running_pid = tomcat_pid_for(tc)
+        if running_pid:
+            if args.slot is not None and int(args.slot) != int(meta["slot"]):
+                die(f"Lane '{task}' is already running on slot {meta['slot']} (PID {running_pid}). Run `semoss-env down {task}` before changing slots.")
+            st = run(["bash", str(LANE_TOMCAT), "status"], env=tomcat_env(task, meta), check=False)
+            if st.returncode != 0:
+                die(f"Lane '{task}' JVM (PID {running_pid}) is running but NOT ready. Run `semoss-env down {task}` then `semoss-env up {task}`.")
+            print_urls(task, meta)
+            return
+
+        old_slot = int(meta["slot"])
+        if args.slot is not None:
+            slot = find_free_slot(exclude_task=task, preferred=args.slot)
+            if slot is None:
+                die(f"Slot {args.slot} is currently occupied by another running lane.")
+        else:
+            slot = find_free_slot(exclude_task=task, preferred=old_slot)
+            if slot is None:
+                slot = find_free_slot(exclude_task=task, preferred=None)
+            if slot is None:
+                die("All 3 side slots (1, 2, 3) are currently running. Park a lane with `semoss-env down <task>` first.")
+
+        if slot != old_slot:
+            print(f"Rebinding lane '{task}' from slot {old_slot} -> slot {slot} (preserving lane-local config edits)...")
+            rebind_runtime_slot(task, meta, old_slot, slot)
+            meta["slot"] = slot
+        configure_tomcat(task, meta)
+        save_meta(task, meta)
+
+        ports = slot_ports(slot)
+        started_redis = start_redis(task, ports["redis"]) if meta.get("redis", True) else False
+
+    # Start Tomcat outside the global lock; unwind Redis if Tomcat fails to become READY
+    res = run(["bash", str(LANE_TOMCAT), "start"], env=tomcat_env(task, meta), check=False)
+    if res.returncode != 0:
+        if started_redis:
+            stop_redis(task, ports["redis"])
+        die(f"Failed starting lane '{task}'.")
+
+    with global_lock():
+        meta = load_meta(task)
+        meta["resumedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        save_meta(task, meta)
+        write_stamp(task, meta)
+    print_urls(task, meta)
+
+
+def cmd_down(args: argparse.Namespace) -> None:
+    with global_lock():
+        task = validate_task(args.task)
+        meta = load_meta(task)
+        if meta["mode"] != "full":
+            print(f"Lane '{task}' is ui-only (no backend processes to stop).")
+            return
+        stop_lane_processes(task, meta)
+        print(f"Lane '{task}' parked (worktrees, runtime files, and Postgres DB '{meta['postgresDb']}' preserved).")
+
+
+def cmd_reload(args: argparse.Namespace) -> None:
+    task = validate_task(args.task)
+    meta = load_meta(task)
+    if meta["mode"] != "full":
+        die(f"Lane '{task}' is ui-only; Vite hot-reloads automatically.")
+    if not meta.get("provisioned", False):
+        die(f"Lane '{task}' is not provisioned.")
+
+    semoss_src = Path(meta["repos"]["Semoss"]["path"])
+    monolith_src = Path(meta["repos"]["Monolith"]["path"])
+    prev_repos = meta.get("deployedBuild", {}).get("repos", {})
+    prev_s = prev_repos.get("Semoss", {})
+    prev_m = prev_repos.get("Monolith", {})
+
+    cur_s = java_source_fingerprint(semoss_src)
+    cur_m = java_source_fingerprint(monolith_src)
+
+    s_changed = cur_s["sourceHash"] != prev_s.get("sourceHash")
+    m_changed = cur_m["sourceHash"] != prev_m.get("sourceHash")
+    wc_changed = cur_m["webContentHash"] != prev_m.get("webContentHash")
+    head_moved = (cur_s["fullSha"] != prev_s.get("fullSha")) or (cur_m["fullSha"] != prev_m.get("fullSha"))
+    pom_changed = (cur_s["pomHash"] != prev_s.get("pomHash")) or (cur_m["pomHash"] != prev_m.get("pomHash"))
+    del_or_ren = bool(cur_s["uncommittedDelOrRen"] or cur_m["uncommittedDelOrRen"])
+    cross_repo_api = (s_changed and m_changed) or (m_changed and meta.get("useStagedOverlay", False))
+
+    needs_initial = bool(meta.get("needsInitialBuild")) or not (env_dir(task) / "tomcat" / "releases" / "current").is_dir()
+    need_full = args.full or needs_initial or head_moved or pom_changed or wc_changed or del_or_ren or cross_repo_api
+
+    # Build completely outside live paths and outside the global lock (running lane stays up!)
+    if not need_full:
+        new_build, new_inv, lost_classes = stage_fast_overlay(task, meta)
+        if lost_classes:
+            print("Detected removed/renamed .class (including nested or untracked class); escalating to clean full WAR rebuild...")
+            need_full = True
+    if need_full:
+        reasons = [r for r, cond in [
+            ("--full", args.full),
+            ("initial build", needs_initial),
+            ("HEAD moved / new commit", head_moved),
+            ("pom.xml changed", pom_changed),
+            ("WebContent changed", wc_changed),
+            ("deleted/renamed class", del_or_ren or not (args.full or needs_initial or head_moved or pom_changed or wc_changed or cross_repo_api)),
+            ("cross-repo Semoss+Monolith change", cross_repo_api),
+        ] if cond]
+        print(f"Full clean WAR rebuild ({', '.join(reasons)}). Running lane stays up during build.")
+        new_build, new_inv = stage_full_war(task, meta)
+        new_overlay_flag = False
+    else:
+        new_overlay_flag = True
+
+    tc = env_dir(task) / "tomcat"
+    releases = tc / "releases"
+    rel_cur, rel_prev, rel_nxt = releases / "current", releases / "prev", releases / "next"
+    st_cur, st_prev, st_nxt = tc / "staged-classes", tc / "staged-classes.prev", tc / "staged-classes.next"
+
+    # Acquire lock for slot check, stop, and atomic swap
+    with global_lock():
+        meta = load_meta(task)
+        old_overlay_flag = bool(meta.get("useStagedOverlay", False))
+        was_running = tomcat_pid_for(tc) is not None
+        if not was_running:
+            old_slot = int(meta["slot"])
+            slot = find_free_slot(exclude_task=task, preferred=old_slot) or find_free_slot(exclude_task=task, preferred=None)
+            if slot is None:
+                die("All 3 side slots (1, 2, 3) are currently running. Park a lane before reloading.")
+            if slot != old_slot:
+                rebind_runtime_slot(task, meta, old_slot, slot)
+                meta["slot"] = slot
+                save_meta(task, meta)
+
+        if was_running:
+            res_stop = run(["bash", str(LANE_TOMCAT), "stop"], env=tomcat_env(task, meta), check=False)
+            if res_stop.returncode != 0 or tomcat_pid_for(tc):
+                die("Failed stopping Tomcat before swap; build staged safely without touching running lane.")
+
+        swapped_rel = False
+        swapped_st = False
+        started_redis = False
+        ports = slot_ports(int(meta["slot"]))
+        try:
+            if not new_overlay_flag:
+                if rel_prev.exists():
+                    shutil.rmtree(rel_prev)
+                if rel_cur.exists():
+                    rel_cur.rename(rel_prev)
+                rel_nxt.rename(rel_cur)
+                swapped_rel = True
+            else:
+                if st_prev.exists():
+                    shutil.rmtree(st_prev)
+                if st_cur.exists():
+                    st_cur.rename(st_prev)
+                st_nxt.rename(st_cur)
+                swapped_st = True
+
+            configure_tomcat(task, meta, use_overlay=new_overlay_flag)
+            if meta.get("redis", True):
+                started_redis = start_redis(task, ports["redis"])
+            res_start = run(["bash", str(LANE_TOMCAT), "start"], env=tomcat_env(task, meta), check=False)
+            if res_start.returncode != 0:
+                raise RuntimeError("New deployment failed readiness probe.")
+        except BaseException as exc:
+            print(f"ERROR: Activation failed ({exc}). Rolling back to previous known-good deployment...", file=sys.stderr)
+            # Ensure failed JVM is fully exited before restoring files
+            if tomcat_pid_for(tc):
+                rb_stop = run(["bash", str(LANE_TOMCAT), "stop"], env=tomcat_env(task, meta), check=False)
+                if rb_stop.returncode != 0 or tomcat_pid_for(tc):
+                    die("CRITICAL: Failed deployment JVM did not stop cleanly; manual inspection required before restoring files.")
+            if swapped_rel and rel_prev.exists():
+                if rel_cur.exists():
+                    shutil.rmtree(rel_cur)
+                rel_prev.rename(rel_cur)
+            if swapped_st and st_prev.exists():
+                if st_cur.exists():
+                    shutil.rmtree(st_cur)
+                st_prev.rename(st_cur)
+            configure_tomcat(task, meta, use_overlay=old_overlay_flag)
+            if was_running:
+                rb_start = run(["bash", str(LANE_TOMCAT), "start"], env=tomcat_env(task, meta), check=False)
+                if rb_start.returncode != 0:
+                    die("Reload failed AND rollback restart did not reach READY; inspect lane logs.")
+                die("Reload failed; verified rollback to previous deployment is READY.")
+            else:
+                if started_redis:
+                    stop_redis(task, ports["redis"])
+                die("Reload failed; files restored to previous deployment (lane remains parked).")
+
+        # Readiness succeeded: clear old staged-classes if full WAR now owns everything, commit metadata + inventory + stamp
+        if not new_overlay_flag:
+            for d in (st_cur / "semoss", st_cur / "monolith"):
+                if d.exists():
+                    shutil.rmtree(d)
+                d.mkdir(parents=True, exist_ok=True)
+        save_class_inventory(task, new_inv)
+        meta["needsInitialBuild"] = False
+        meta["useStagedOverlay"] = new_overlay_flag
+        meta["deployedBuild"] = new_build
+        meta["resumedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        save_meta(task, meta)
+        write_stamp(task, meta)
+    print_urls(task, meta)
+
+
+def verify_backend_running(backend: str) -> tuple[int, str]:
+    if backend in ("0", "main", "baseline"):
+        if not tomcat_pid_for(TOMCAT_HOME):
+            die("Primary baseline (:9090) is not running. Start it first.")
+        return 9090, "baseline"
+    bm = load_meta(backend)
+    if bm.get("mode") != "full":
+        die(f"Backend target '{backend}' is ui-only and has no Tomcat server.")
+    if not tomcat_pid_for(env_dir(backend) / "tomcat"):
+        die(f"Backend lane '{backend}' is not running. Start it with `semoss-env up {backend}` first.")
+    http_port = slot_ports(int(bm["slot"]))["http"]
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/Monolith/env-stamp.json", timeout=3) as resp:
+            stamp = json.loads(resp.read().decode("utf-8"))
+            if stamp.get("task") != backend:
+                die(f"Port {http_port} is serving lane '{stamp.get('task')}', not '{backend}'. Refusing to proxy.")
+    except Exception as exc:
+        die(f"Could not verify backend '{backend}' on port {http_port}: {exc}")
+    return http_port, backend
+
+
+def pnpm_command() -> list[str]:
+    if PNPM_1218_LAUNCHER.exists():
+        return ["sh", str(PNPM_1218_LAUNCHER)]
+    native = shutil.which("pnpm")
+    if native:
+        return [native]
+    die("pnpm not found on PATH or at ~/Library/pnpm/.tools/pnpm/12.18.0/bin/pnpm.")
+    return ["pnpm"]
+
+
+def cmd_ui(args: argparse.Namespace) -> None:
+    task = validate_task(args.task)
+    meta = load_meta(task)
+    web_root = Path(meta["repos"]["SemossWeb"]["path"])
+    if not (web_root / "node_modules").exists():
+        die(f"Frontend dependencies missing in {web_root}. Run scoped pnpm install first:\n"
+            f'  cd "{web_root}" && sh ~/Library/pnpm/.tools/pnpm/12.18.0/bin/pnpm install --frozen-lockfile --filter "@semoss/{args.package}..."')
+
+    backend = args.backend
+    if backend in (None, "self"):
+        backend = task if meta["mode"] == "full" else "0"
+    http_port, resolved_backend = verify_backend_running(backend)
+
+    pkg = args.package
+    if args.port:
+        if port_is_listening(args.port):
+            die(f"Requested Vite port {args.port} is already occupied.")
+        vite_port = args.port
+    else:
+        start_offset = int(meta["slot"]) if meta.get("slot") else 4
+        vite_port = pick_free_vite_port(pkg, start_offset)
+
+    filter_pkg = f"@semoss/{pkg}"
+    print(f"Launching Vite ({filter_pkg}) from {web_root}")
+    print(f"  UI URL:  http://{task}.localhost:{vite_port}")
+    print(f"  Backend: http://localhost:{http_port}/Monolith (verified: {resolved_backend})")
+    cmd = [*pnpm_command(), "--filter", filter_pkg, "exec", "vite",
+           "--configLoader", "runner", "--host", f"{task}.localhost", "--port", str(vite_port), "--strictPort"]
+
+    PROXIES_DIR.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(cmd, cwd=str(web_root), env={**os.environ, "ENDPOINT": f"http://localhost:{http_port}", "MODULE": "/Monolith"})
+    lease_file = PROXIES_DIR / f"{task}-{proc.pid}.json"
+    lease_file.write_text(json.dumps({"pid": proc.pid, "task": task, "backend": resolved_backend, "port": vite_port}) + "\n")
+    try:
+        rc = proc.wait()
+        if rc != 0:
+            sys.exit(rc)
+    finally:
+        lease_file.unlink(missing_ok=True)
+
+
+def footprint_mb(pid: int | None) -> str:
+    if not pid:
+        return "-"
+    res = run(["footprint", "-p", str(pid)], capture=True, check=False)
+    m = re.search(r"Footprint:\s*([0-9.]+\s*[KMG]B)", res.stdout)
+    return m.group(1) if m else "?"
+
+
+def cmd_status(_args: argparse.Namespace) -> None:
+    print(f"{'LANE':<18} {'STATE':<8} {'SLOT':<5} {'HTTP/HTTPS':<12} {'JDWP':<6} {'DB':<20} {'MEM':<9} {'BRANCHES'}")
+    print("-" * 116)
+    p0 = tomcat_pid_for(TOMCAT_HOME)
+    s0, m0 = git_info(BASE_SEMOSS), git_info(BASE_MONOLITH)
+    b0 = f"S:{s0['branch']}{'*' if s0['dirty'] else ''} M:{m0['branch']}{'*' if m0['dirty'] else ''}"
+    print(f"{'baseline (main)':<18} {'UP' if p0 else 'DOWN':<8} {'0':<5} {'9090/8443':<12} {'8000':<6} {'postgres':<20} {footprint_mb(p0):<9} {b0}")
+
+    for task in all_tasks():
+        m = load_meta(task)
+        if m["mode"] == "ui-only":
+            wb = git_info(Path(m["repos"]["SemossWeb"]["path"]))
+            print(f"{task:<18} {'UI-ONLY':<8} {'-':<5} {'-':<12} {'-':<6} {'-':<20} {'-':<9} W:{wb['branch']}{'*' if wb['dirty'] else ''}")
+            continue
+        slot = m.get("slot")
+        ports = slot_ports(int(slot)) if slot else None
+        pid = tomcat_pid_for(env_dir(task) / "tomcat")
+        s_i = git_info(Path(m["repos"]["Semoss"]["path"]))
+        m_i = git_info(Path(m["repos"]["Monolith"]["path"]))
+        br = f"S:{s_i['branch']}{'*' if s_i['dirty'] else ''} M:{m_i['branch']}{'*' if m_i['dirty'] else ''}"
+        state = "UP" if pid else ("PARTIAL" if not m.get("provisioned") else "PARKED")
+        hp = f"{ports['http']}/{ports['https']}" if ports else "-"
+        jdwp = str(ports["debug"]) if ports else "-"
+        print(f"{task:<18} {state:<8} {str(slot or '-'):<5} {hp:<12} {jdwp:<6} {m['postgresDb']:<20} {footprint_mb(pid):<9} {br}")
+
+
+def cmd_reset_data(args: argparse.Namespace) -> None:
+    task = validate_task(args.task)
+    with global_lock():
+        meta = load_meta(task)
+        if meta["mode"] != "full":
+            die(f"Lane '{task}' is ui-only and has no runtime data.")
+        stop_lane_processes(task, meta)
+        clone_runtime(task, with_rooms=args.with_rooms)
+        if meta.get("dbOwned"):
+            create_pg_db(meta["postgresDb"], allow_recreate=True)
+        render_initial_runtime_config(task, meta)
+        save_meta(task, meta)
+    print(f"Lane '{task}' data reset complete.")
+
+
+def cmd_rm(args: argparse.Namespace) -> None:
+    with global_lock():
+        task = validate_task(args.task)
+        meta = load_meta(task)
+        base_map = {"Semoss": BASE_SEMOSS, "Monolith": BASE_MONOLITH, "SemossWeb": BASE_SEMOSSWEB}
+
+        # Check no other lane attaches any of our managed worktrees
+        for name, info in meta.get("repos", {}).items():
+            if info.get("managed"):
+                mp = str(Path(info["path"]).resolve())
+                for other in all_tasks():
+                    if other == task:
+                        continue
+                    om = load_meta(other)
+                    op = om.get("repos", {}).get(name, {}).get("path")
+                    if op and str(Path(op).resolve()) == mp:
+                        die(f"Managed {name} worktree '{mp}' is still attached to lane '{other}'. Remove '{other}' first.")
+
+        dirty_wts: list[str] = []
+        for name, info in meta.get("repos", {}).items():
+            if info.get("managed"):
+                p = Path(info["path"])
+                if p.exists() and git_info(p)["dirty"]:
+                    dirty_wts.append(f"{name} ({p})")
+        if dirty_wts and not args.force:
+            die("Refusing to remove lane with uncommitted/untracked changes in managed worktrees:\n  - "
+                + "\n  - ".join(dirty_wts)
+                + "\nCommit/stash them or re-run with `--force`.")
+
+        if not args.yes:
+            db_note = meta.get("postgresDb") if meta.get("dbOwned") else "shared/unowned (not dropped)"
+            ans = input(f"Remove lane '{task}' (DB={db_note}, dir={env_dir(task)})? [y/N] ").strip().lower()
+            if ans != "y":
+                print("Cancelled.")
+                return
+
+        if meta["mode"] == "full":
+            stop_lane_processes(task, meta)
+            if meta.get("dbOwned"):
+                db = meta["postgresDb"]
+                drop_pg_db(db)
+                print(f"Dropped Postgres DB '{db}'.")
+
+        for name, info in meta.get("repos", {}).items():
+            if info.get("managed"):
+                wt_path = Path(info["path"]).resolve()
+                if env_dir(task) not in wt_path.parents:
+                    die(f"Managed worktree path '{wt_path}' is outside lane root; aborting.")
+                if wt_path.exists():
+                    rm_cmd = ["git", "-C", str(base_map[name]), "worktree", "remove"]
+                    if args.force:
+                        rm_cmd.append("--force")
+                    rm_cmd.append(str(wt_path))
+                    res = run(rm_cmd, check=False, capture=True)
+                    if res.returncode != 0:
+                        die(f"Failed removing {name} worktree ({wt_path}): {res.stderr.strip()}")
+                branch = info.get("branchCreated")
+                if branch:
+                    # NEVER use -D (never delete unmerged commits); keep branch if unmerged and print its name
+                    br_res = run(["git", "-C", str(base_map[name]), "branch", "-d", branch], check=False, capture=True)
+                    if br_res.returncode != 0:
+                        print(f"Kept {name} branch '{branch}' (contains unmerged commits or still referenced).")
+
+        shutil.rmtree(env_dir(task))
+        print(f"Removed lane '{task}'.")
+
+
+def cmd_config(args: argparse.Namespace) -> None:
+    # the page reads this instead of parsing the source
+    values = {
+        "LANES_ROOT": str(LANES_ROOT), "LANES_ENV": str(LANES_ENV), "WORKSPACE": str(WORKSPACE),
+        "TOMCAT_HOME": str(TOMCAT_HOME), "BASE_SEMOSS": str(BASE_SEMOSS), "BASE_MONOLITH": str(BASE_MONOLITH),
+        "BASE_SEMOSSWEB": str(BASE_SEMOSSWEB), "MVN_BIN": str(MVN_BIN), "PG_BIN": str(PG_BIN),
+        "REDIS_BIN": str(REDIS_BIN), "REDIS_CLI": str(REDIS_CLI), "RG_BIN": str(RG_BIN),
+        "PNPM_1218_LAUNCHER": str(PNPM_1218_LAUNCHER), "LANE_JAVA_HOME": LANE_JAVA_HOME,
+        "LANE_JAVA_VERSIONS": " ".join(LANE_JAVA_VERSIONS), "RUNTIME_CONFIG_DIR": str(RUNTIME_CONFIG_DIR),
+        "MS_HOST": MS_HOST, "PG_TEMPLATE": PG_TEMPLATE,
+    }
+    checks = {
+        "WORKSPACE": WORKSPACE, "TOMCAT_HOME": TOMCAT_HOME, "BASE_SEMOSS": BASE_SEMOSS, "BASE_MONOLITH": BASE_MONOLITH,
+        "RUNTIME_CONFIG_DIR": RUNTIME_CONFIG_DIR / "RDF_Map.prop",
+        "MVN_BIN": MVN_BIN, "PG_BIN": PG_BIN / "psql", "REDIS_BIN": REDIS_BIN, "RG_BIN": RG_BIN,
+        "LANE_JAVA_HOME": Path(LANE_JAVA_HOME) / "bin" / "java" if LANE_JAVA_HOME else None,
+    }
+    missing = [k for k, p in checks.items() if p is None or not p.exists()]
+    if args.json:
+        print(json.dumps({"values": values, "missing": missing}))
+        return
+    for k, v in values.items():
+        print(f"{k:20} {v}{'   (missing)' if k in missing else ''}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="semoss-env", description="Manage parallel SEMOSS dev lanes.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_new = sub.add_parser("new", help="Create a new task lane")
+    p_new.add_argument("task")
+    p_new.add_argument("--mode", choices=["full", "ui-only"], default="full")
+    p_new.add_argument("--repos", default="", help="Comma-separated repos to create branches/worktrees for: semoss,monolith,web")
+    p_new.add_argument("--from", dest="from_ref", default="origin/dev")
+    p_new.add_argument("--branch", help="Name of the branch created in the --repos worktrees (default: lane/<task>)")
+    p_new.add_argument("--semoss", help="Attach existing Semoss worktree path (must not be primary checkout)")
+    p_new.add_argument("--monolith", help="Attach existing Monolith worktree path (must not be primary checkout)")
+    p_new.add_argument("--web", help="Attach existing SemossWeb worktree path")
+    p_new.add_argument("--db", choices=["isolated", "shared"], default="isolated")
+    p_new.add_argument("--redis", choices=["on", "off"], default="on")
+    p_new.add_argument("--with-rooms", action="store_true")
+    p_new.add_argument("--with-scheduler", action="store_true")
+    p_new.add_argument("--no-build", action="store_true", help="Skip initial WAR build during new (builds on first up/reload after your edits)")
+    p_new.add_argument("--fetch", action="store_true", help="Run `git fetch origin` before creating worktrees")
+    p_new.add_argument("--slot", type=int)
+    p_new.set_defaults(func=cmd_new)
+
+    p_up = sub.add_parser("up", help="Start a lane")
+    p_up.add_argument("task")
+    p_up.add_argument("--slot", type=int)
+    p_up.set_defaults(func=cmd_up)
+
+    p_down = sub.add_parser("down", help="Stop (park) a lane while keeping its data")
+    p_down.add_argument("task")
+    p_down.set_defaults(func=cmd_down)
+
+    p_rel = sub.add_parser("reload", help="Rebuild and restart a lane safely with automatic rollback")
+    p_rel.add_argument("task")
+    p_rel.add_argument("--full", action="store_true", help="Force clean full WAR rebuild")
+    p_rel.set_defaults(func=cmd_reload)
+
+    p_ui = sub.add_parser("ui", help="Start Vite dev server pointed at a verified running lane")
+    p_ui.add_argument("task")
+    p_ui.add_argument("--package", default="client", choices=sorted(VITE_BASE_PORTS.keys()))
+    p_ui.add_argument("--backend", default="self", help="Target running lane name or '0' for baseline :9090")
+    p_ui.add_argument("--port", type=int)
+    p_ui.set_defaults(func=cmd_ui)
+
+    p_cfg = sub.add_parser("config", help="Show the machine settings this kit resolved from lanes.env")
+    p_cfg.add_argument("--json", action="store_true")
+    p_cfg.set_defaults(func=cmd_config)
+
+    p_st = sub.add_parser("status", help="Show all lanes, ports, branches, and memory")
+    p_st.set_defaults(func=cmd_status)
+
+    p_rs = sub.add_parser("reset-data", help="Reset lane runtime files and owned Postgres DB from template")
+    p_rs.add_argument("task")
+    p_rs.add_argument("--with-rooms", action="store_true")
+    p_rs.set_defaults(func=cmd_reset_data)
+
+    p_rm = sub.add_parser("rm", help="Tear down and delete a lane")
+    p_rm.add_argument("task")
+    p_rm.add_argument("--yes", "-y", action="store_true")
+    p_rm.add_argument("--force", action="store_true", help="Discard uncommitted changes in managed worktrees (never force-deletes branches)")
+    p_rm.set_defaults(func=cmd_rm)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
