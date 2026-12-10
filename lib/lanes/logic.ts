@@ -7,6 +7,13 @@ export const RESERVED_TASKS = ["template", "postgres", "baseline", "main", "defa
 export const SLOTS = [1, 2, 3]
 export const MAIN_PORT = 9090
 
+// A Start request may choose one of the fixed side slots; "auto" lets semoss-env prefer the lane's last slot.
+function slotArg(value: unknown): number | null | { error: string } {
+  if (value === undefined || value === null || value === "" || value === "auto") return null
+  const slot = typeof value === "number" ? value : typeof value === "string" && /^[1-3]$/.test(value) ? Number(value) : NaN
+  return Number.isInteger(slot) && SLOTS.includes(slot) ? slot : { error: "Slot: choose 1, 2 or 3, or auto." }
+}
+
 export function slotPorts(slot: number) {
   return { http: 9090 + 100 * slot, https: 8443 + 100 * slot, debug: 8000 + 100 * slot, redis: 6379 + slot }
 }
@@ -156,7 +163,11 @@ export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: b
   const cli = (...args: string[]): Step => ({ tool: "semoss-env", args })
   const one = (title: string, ...args: string[]): Plan => ({ lane: task, action, title, steps: [cli(...args)] })
 
-  if (action === "up") return one(`Start ${task}`, "up", task)
+  if (action === "up") {
+    const slot = slotArg(input.slot)
+    if (typeof slot === "object" && slot !== null && "error" in slot) return slot
+    return one(`Start ${task}`, "up", task, ...(slot === null ? [] : ["--slot", String(slot)]))
+  }
   if (action === "down") return one(`Stop ${task}`, "down", task)
   if (action === "reload") return one(`Reload ${task}`, "reload", task)
   if (action === "reload-full") return one(`Rebuild ${task} in full`, "reload", task, "--full")

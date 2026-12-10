@@ -211,7 +211,27 @@ const commands = {
     console.log(`Lane '${task}' provisioned. Start it with: semoss-env up ${task}`)
   },
 
-  up: async () => start(fullLane()),
+  async up() {
+    const meta = fullLane()
+    const asked = value("--slot", "")
+    if (asked) {
+      const slot = Number(asked)
+      if (![1, 2, 3].includes(slot)) die("Slot must be 1, 2 or 3.")
+      const running = readState().running[task]
+      if (running) {
+        if (Number(meta.slot) !== slot) die(`Lane '${task}' is already running on slot ${meta.slot} (PID 4242). Run 'semoss-env down ${task}' before changing slots.`)
+        return start(meta)
+      }
+      const taken = Object.entries(readState().running).some(([other, lane]) => other !== task && lane.port === ports(slot).http)
+      if (taken) die(`Slot ${slot} is currently occupied by another running lane.`)
+      if (Number(meta.slot) !== slot) {
+        console.log(`Rebinding lane '${task}' from slot ${meta.slot} -> slot ${slot} (preserving lane-local config edits)...`)
+        meta.slot = slot
+        writeMeta(meta)
+      }
+    }
+    return start(meta)
+  },
 
   async down() {
     const meta = readMeta()

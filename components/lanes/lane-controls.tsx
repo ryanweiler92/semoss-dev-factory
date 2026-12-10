@@ -20,14 +20,16 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { StatefulButton } from "@/components/ui/stateful-button"
-import type { Lane } from "@/lib/lanes/logic"
+import { SLOTS, type Lane, slotPorts } from "@/lib/lanes/logic"
 
 export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean }) {
-  const { refresh } = useLanes()
+  const { refresh, state } = useLanes()
   const [sending, setSending] = React.useState<string | null>(null)
   const [error, setError] = React.useState<string | null>(null)
   const [asking, setAsking] = React.useState<"rm" | "reset-data" | null>(null)
   const [force, setForce] = React.useState(false)
+  const [startSlot, setStartSlot] = React.useState<"auto" | "1" | "2" | "3">("auto")
+  const pickerId = React.useId()
 
   const full = lane.mode === "full"
   const busy = lane.job?.status === "running"
@@ -39,6 +41,10 @@ export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean 
   const branches = [...new Set(lane.repos.filter((repo) => repo.role === "branch").map((repo) => repo.branch))]
   const ownDb = full && !lane.dbShared && lane.db !== ""
   const size = compact ? "sm" : "default"
+  const slots = state?.slots ?? []
+  const occupied = new Map(slots.filter((entry) => entry.lane).map((entry) => [entry.slot, entry.lane as string]))
+  const selectedTaken = startSlot !== "auto" && occupied.has(Number(startSlot))
+  const preferredSlot = lane.slot && !occupied.has(lane.slot) ? lane.slot : null
 
   function ask(what: "rm" | "reset-data") {
     setForce(false)
@@ -71,16 +77,37 @@ export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean 
         ) : (
           <>
             {canStart && (
-              <StatefulButton
-                size={size}
-                disabled={locked}
-                status={sending === "up" ? "loading" : "idle"}
-                icon={<PlayIcon />}
-                title="Start this lane with its last build"
-                onClick={() => run("up")}
-              >
-                Start
-              </StatefulButton>
+              <>
+                <select
+                  id={pickerId}
+                  value={startSlot}
+                  disabled={locked}
+                  onChange={(event) => setStartSlot(event.target.value as typeof startSlot)}
+                  aria-label="Slot to start on"
+                  title="Choose the slot to start this lane on"
+                  className={compact ? "h-7 max-w-28 rounded-md border border-border bg-card px-2 text-xs shadow-xs outline-none focus-visible:ring-3 focus-visible:ring-ring/30" : "h-8 rounded-md border border-border bg-card px-2 text-sm shadow-xs outline-none focus-visible:ring-3 focus-visible:ring-ring/30"}
+                >
+                  <option value="auto">{preferredSlot ? `Auto (${slotPorts(preferredSlot).http})` : "Auto slot"}</option>
+                  {SLOTS.map((slot) => {
+                    const owner = occupied.get(slot)
+                    return (
+                      <option key={slot} value={String(slot)} disabled={Boolean(owner)}>
+                        {slotPorts(slot).http}{owner ? ` · ${owner}` : ""}
+                      </option>
+                    )
+                  })}
+                </select>
+                <StatefulButton
+                  size={size}
+                  disabled={locked || selectedTaken}
+                  status={sending === "up" ? "loading" : "idle"}
+                  icon={<PlayIcon />}
+                  title={selectedTaken ? "That slot is already running" : "Start this lane with its last build"}
+                  onClick={() => run("up", startSlot === "auto" ? {} : { slot: Number(startSlot) })}
+                >
+                  Start
+                </StatefulButton>
+              </>
             )}
             <StatefulButton
               size={size}

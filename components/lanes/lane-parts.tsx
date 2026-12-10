@@ -38,11 +38,11 @@ export function laneStatus(lane: Lane): { tone: Tone; word: string; detail: stri
     case "starting":
       return { tone: "busy", word: "Starting...", detail: "its server is up but does not answer yet" }
     case "stopped":
-      return { tone: "idle", word: "Stopped", detail: "" }
+      return { tone: "idle", word: "Stopped", detail: lane.slot ? `last used ${slotPorts(lane.slot).http}` : "" }
     case "unfinished":
       return { tone: "problem", word: "Not finished", detail: "creating it stopped part-way. Remove it, then create it again" }
     case "unknown":
-      return { tone: "idle", word: "Unknown", detail: "this page cannot see which servers are running" }
+      return { tone: "idle", word: "Unknown", detail: lane.slot ? `last used ${slotPorts(lane.slot).http}; this page cannot see which servers are running` : "this page cannot see which servers are running" }
     case "ui-only":
       return { tone: "outline", word: "UI only", detail: `it uses the main server on port ${MAIN_PORT}` }
   }
