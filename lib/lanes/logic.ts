@@ -101,12 +101,44 @@ export function refError(ref: string): string | null {
   return ok ? null : "Use a branch, tag or commit, for example origin/dev."
 }
 
+// Per-database settings (semoss-env db-plan); the tool checks the rules again itself.
+export const DB_SETTINGS = ["snapshot_copy", "fresh_copy", "empty", "no_chats", "shared"] as const
+export type DbSetting = (typeof DB_SETTINGS)[number]
+export const DB_SETTING_LABELS: Record<DbSetting, string> = {
+  snapshot_copy: "Copy from snapshot",
+  fresh_copy: "Fresh copy from main",
+  empty: "Empty (tables, no rows)",
+  no_chats: "Copy without chats",
+  shared: "Shared with main",
+}
+export type DbPlanRow = { database: string; kind: "pg" | "h2"; setting: DbSetting; copyBytes: number | null; engines: number }
+export type DbPlanReport = { rows: DbPlanRow[]; warnings: string[]; errors: string[]; default: string }
+
+/** The settings a database can take: H2 files only copy or empty; no_chats is for modellogs; security is never shared. */
+export function dbSettingsFor(row: Pick<DbPlanRow, "database" | "kind">): DbSetting[] {
+  if (row.kind === "h2") return ["snapshot_copy", "empty"]
+  return DB_SETTINGS.filter((s) => (s !== "no_chats" || row.database === "modellogs") && (s !== "shared" || row.database !== "security"))
+}
+
+/** Overrides as the tool's --db-plan value, e.g. "modellogs:snapshot_copy,themes:fresh_copy". */
+export function dbPlanArg(raw: unknown): string | { error: string } {
+  if (raw === undefined || raw === null) return ""
+  if (typeof raw !== "object" || Array.isArray(raw)) return { error: "Databases: unreadable choices." }
+  const parts: string[] = []
+  for (const [name, setting] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^[a-z0-9_]{1,63}$/.test(name)) return { error: `Databases: "${name}" is not a database name.` }
+    if (typeof setting !== "string" || !(DB_SETTINGS as readonly string[]).includes(setting)) return { error: `Databases: unknown setting for ${name}.` }
+    parts.push(`${name}:${setting}`)
+  }
+  return parts.join(",")
+}
+
 export type Step = { tool: "semoss-env" | "make-runtime-base.sh" | "make-template-db.sh"; args: string[] }
 export type Plan = { lane: string | null; action: string; title: string; steps: Step[] }
 
 // Turns a request body into the exact commands to run. Everything from the browser is checked here;
 // values only ever become separate arguments, never part of a shell string.
-export function planJob(raw: unknown, kit: { branchFlag: boolean }): Plan | { error: string } {
+export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: boolean }): Plan | { error: string } {
   const input = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
   const action = typeof input.action === "string" ? input.action : ""
   if (action === "setup-runtime-base")
@@ -154,6 +186,12 @@ export function planJob(raw: unknown, kit: { branchFlag: boolean }): Plan | { er
   if (input.fetch === true) args.push("--fetch")
   if (full) {
     args.push("--db", input.sharedDb === true ? "shared" : "isolated", "--redis", input.redis === false ? "off" : "on")
+    if (input.sharedDb !== true) {
+      const dbPlan = dbPlanArg(input.dbPlan)
+      if (typeof dbPlan !== "string") return dbPlan
+      if (dbPlan && !kit.dbPlanFlag) return { error: "This copy of semoss-env has no per-database settings; leave the databases on their defaults." }
+      if (dbPlan) args.push("--db-plan", dbPlan)
+    }
     if (input.withScheduler === true) args.push("--with-scheduler")
   }
   const start = full && input.start !== false

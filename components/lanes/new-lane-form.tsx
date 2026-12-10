@@ -4,12 +4,13 @@ import { CheckIcon, TriangleAlertIcon } from "lucide-react"
 import * as React from "react"
 
 import { sendCommand } from "@/components/lanes/bits"
+import { DbPlanFields, useDbPlan } from "@/components/lanes/db-plan-fields"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { type ControllerState, REPO_KEYS, REPO_NAMES, type RepoKey, branchError, refError, taskError } from "@/lib/lanes/logic"
+import { type ControllerState, type DbSetting, REPO_KEYS, REPO_NAMES, type RepoKey, branchError, refError, taskError } from "@/lib/lanes/logic"
 
 export type Draft = {
   task: string
@@ -22,8 +23,10 @@ export type Draft = {
   sharedDb: boolean
   noRedis: boolean
   withScheduler: boolean
+  /** per-database choices over the lanes.env defaults */
+  dbPlan: Record<string, DbSetting>
 }
-export const BLANK_DRAFT: Draft = { task: "", branch: "", mode: "full", repos: ["semoss"], from: "origin/dev", fetch: true, sharedDb: false, noRedis: false, withScheduler: false }
+export const BLANK_DRAFT: Draft = { task: "", branch: "", mode: "full", repos: ["semoss"], from: "origin/dev", fetch: true, sharedDb: false, noRedis: false, withScheduler: false, dbPlan: {} }
 
 const MODES = [
   { value: "full", title: "Full server", text: "Its own SEMOSS on its own port, with its own files and database." },
@@ -83,6 +86,8 @@ export function NewLaneForm({
   }, [])
 
   const full = draft.mode === "full"
+  const dbPlan = useDbPlan(full && !draft.sharedDb, draft.dbPlan ?? {}, false)
+  const dbPlanBlocked = full && !draft.sharedDb && dbPlan !== null && dbPlan !== "none" && "errors" in dbPlan && dbPlan.errors.length > 0
   const repos: RepoKey[] = full ? REPO_KEYS.filter((key) => draft.repos.includes(key)) : ["web"]
   // the start point has to exist in every repo the lane builds or checks out
   const needed: RepoKey[] = !full ? ["web"] : repos.includes("web") ? ["semoss", "monolith", "web"] : ["semoss", "monolith"]
@@ -113,6 +118,7 @@ export function NewLaneForm({
     setTried(true)
     const firstBad = !draft.task || nameProblem ? "name" : branchProblem ? "branch" : fromProblem ? "from" : null
     if (firstBad) return document.getElementById(`${id}-${firstBad}`)?.focus()
+    if (dbPlanBlocked) return setProblem("Fix the database choices first.")
     setSending(true)
     const error = await sendCommand({
       action: "new",
@@ -123,6 +129,7 @@ export function NewLaneForm({
       from: draft.from,
       fetch: draft.fetch,
       sharedDb: draft.sharedDb,
+      dbPlan: full && !draft.sharedDb && dbPlan !== "none" && Object.keys(draft.dbPlan ?? {}).length ? draft.dbPlan : undefined,
       redis: !draft.noRedis,
       withScheduler: draft.withScheduler,
       start,
@@ -267,7 +274,7 @@ export function NewLaneForm({
               ) : (
                 <FieldDescription>
                   {refs === null
-                    ? "Reading the branch list…"
+                    ? "Reading the branch list..."
                     : refs === "failed"
                       ? "The branch list could not be read, so there are no suggestions. Type the branch, tag or commit."
                       : "A branch, tag or commit. Suggestions are the branches every repo of this lane has."}
@@ -290,12 +297,16 @@ export function NewLaneForm({
           )}
         </div>
 
+        {full && !draft.sharedDb && dbPlan !== "none" && (
+          <DbPlanFields report={dbPlan} overrides={draft.dbPlan ?? {}} onChange={(next) => set({ dbPlan: next })} />
+        )}
+
         {full && (
           <details className="text-sm">
             <summary className="w-fit cursor-pointer rounded-md font-medium marker:text-muted-foreground">Advanced</summary>
             <div className="mt-4 flex flex-col gap-4">
               <Option checked={draft.sharedDb} onChange={(on) => set({ sharedDb: on })} title="Use the main server's database instead of a copy">
-                Quicker to create, but whatever this lane changes in the database, the main server gets too.
+                Every database shared with main. Risky: on startup the lane deletes security records for apps it has no files for, on main.
               </Option>
               <Option checked={draft.noRedis} onChange={(on) => set({ noRedis: on })} title="Run without its own Redis">
                 Only for work that does not need Redis.
@@ -321,11 +332,11 @@ export function NewLaneForm({
 
         <div className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            <Button type="submit" size="lg" disabled={sending}>
+            <Button type="submit" size="lg" disabled={sending || dbPlanBlocked}>
               {full ? "Create and start" : "Create"}
             </Button>
             {full && (
-              <Button type="button" variant="outline" size="lg" disabled={sending} onClick={() => create(false)}>
+              <Button type="button" variant="outline" size="lg" disabled={sending || dbPlanBlocked} onClick={() => create(false)}>
                 Create only
               </Button>
             )}

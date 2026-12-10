@@ -20,7 +20,7 @@ export function kit() {
     source = fs.readFileSync(CLI, "utf8")
   } catch {}
   const { constants, configError } = source.includes('add_parser("config"') ? askTool() : { constants: cliConstants(source), configError: "" }
-  return { found: source !== "", branchFlag: source.includes('"--branch"'), constants, configError }
+  return { found: source !== "", branchFlag: source.includes('"--branch"'), dbPlanFlag: source.includes('"--db-plan"'), constants, configError }
 }
 
 // Kits from this repo read lanes.env, so ask them; cached until the tool or lanes.env changes.
