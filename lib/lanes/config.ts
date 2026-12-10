@@ -12,6 +12,7 @@ export const ENVS_DIR = path.join(LANES_ROOT, "envs")
 export const CLI = path.join(LANES_ROOT, "bin/semoss-env")
 export const JOBS_DIR = path.join(LANES_ROOT, "ui-jobs")
 export const INSTRUCTIONS_DIR = path.join(LANES_ROOT, "agent-instructions")
+export const ISSUES_DIR = path.join(LANES_ROOT, "ui-issues")
 
 // Read on every call: the tool can be re-installed while this server runs.
 export function kit() {

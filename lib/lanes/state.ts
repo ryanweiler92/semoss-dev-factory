@@ -4,6 +4,7 @@ import path from "node:path"
 
 import { CLI, DEMO, ENVS_DIR, INSTRUCTIONS_DIR, LANES_ROOT, kit } from "./config"
 import { keepInstructions } from "./instructions"
+import { pruneIssueLinks, readIssueLink } from "./issue-links"
 import { listJobs } from "./jobs"
 import {
   type ControllerState,
@@ -116,6 +117,7 @@ async function readLane(task: string, ps: string | null, job: JobSummary | null,
     servesMainWeb: Boolean(full && ownWeb && docBase && docBase !== ownWeb.path),
     job,
     instructions: null, // readState fills this in
+    issue: readIssueLink(task),
   }
 }
 
@@ -150,6 +152,7 @@ export async function readState(): Promise<ControllerState> {
   }
 
   const exists = new Set(lanes.map((lane) => lane.task))
+  pruneIssueLinks(exists)
   const stillNews = (job: JobSummary) => job.status === "running" || (job.status !== "done" && Date.now() - Date.parse(job.endedAt ?? job.startedAt) < 15 * 60_000)
   const strayJobs = jobs.filter((job, index) => job.lane !== null && !exists.has(job.lane) && jobs.findIndex((other) => other.lane === job.lane) === index && stillNews(job))
 
