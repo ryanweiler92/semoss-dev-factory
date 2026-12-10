@@ -123,7 +123,7 @@ async function readLane(task: string, ps: string | null, job: JobSummary | null,
 const booked = globalThis as { lanesNextRead?: ReturnType<typeof setTimeout> }
 
 export async function readState(): Promise<ControllerState> {
-  const { found, branchFlag, constants } = kit()
+  const { found, branchFlag, constants, configError } = kit()
   const jobs = listJobs() // newest first
   const latest = (match: (job: JobSummary) => boolean) => jobs.find(match) ?? null
   const templateJob = latest((job) => job.action === "setup-template-db")
@@ -155,7 +155,8 @@ export async function readState(): Promise<ControllerState> {
 
   const problems: string[] = []
   if (!found) problems.push(`The lane tool was not found at ${CLI}. Set LANES_ROOT to your .lanes folder and restart this server.`)
-  else if (ps === null) problems.push("This server cannot read the list of running processes, so it cannot tell which lanes are running.")
+  else if (configError) problems.push(configError)
+  if (found && ps === null) problems.push("This server cannot read the list of running processes, so it cannot tell which lanes are running.")
 
   let runtimeBase: string | null = null
   try {
