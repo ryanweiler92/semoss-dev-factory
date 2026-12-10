@@ -32,3 +32,27 @@ The tool finds its lanes root from `LANES_ROOT`, else the folder above `bin/` it
 (a symlink counts, so `.lanes/bin/semoss-env` means `.lanes`).
 
 Lane data (`envs/`, `runtime-base/`, `ui-jobs/`, `ui-proxies/`) stays in the lanes root.
+
+## Lane databases
+
+Each database a lane's engines use gets one setting:
+
+| Setting | What the lane gets |
+|---|---|
+| `snapshot_copy` | a copy from `semoss_template` |
+| `fresh_copy` | a copy of the main `postgres` database right now (`pg_dump`, safe while main runs) |
+| `empty` | the tables, no rows |
+| `no_chats` | modellogs only: a snapshot copy without chat messages and rooms (agents, skills, workspaces stay) |
+| `shared` | main's own database; the lane writes to main |
+
+Defaults are `LANE_DB_PLAN` in `lanes.env` (`*` = every database not listed); override per lane with
+`--db-plan themes:fresh_copy,modellogs:snapshot_copy` on `new` or `reset-data`. `semoss-env db-plan` shows
+what a plan copies, with sizes and warnings, without creating anything.
+
+- Refused: `security:shared` (on startup a lane deletes security records for apps missing from its
+  snapshot folders, which would delete them on main), and `fresh_copy`/`shared` for the H2 file databases
+  (localmaster, scheduler, usertracking).
+- After any security copy the lane's copy loses its Microsoft Graph subscriptions and credentials,
+  sessions and one-time tokens, so a lane cannot cancel main's mail subscriptions.
+- When every Postgres database is `snapshot_copy` the tool clones the whole template in one step, as before.
+- `--db shared` still exists and shares everything, with a warning.

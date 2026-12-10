@@ -460,6 +460,234 @@ def create_pg_db(db_name: str, allow_recreate: bool = False) -> None:
     print(f"Postgres DB '{db_name}' ready in {time.monotonic() - t0:.1f}s.")
 
 
+# ---- per-database plan: what each lane database gets ----
+# snapshot_copy: rows from semoss_template | fresh_copy: rows from primary "postgres" now
+# empty: tables, no rows | no_chats: snapshot copy minus chat history (modellogs) | shared: primary's own
+DB_SETTINGS = ("snapshot_copy", "fresh_copy", "empty", "no_chats", "shared")
+DEFAULT_DB_PLAN = "*:snapshot_copy security:fresh_copy auditlogs:empty modellogs:no_chats"
+H2_DB_KEYS = {"LocalMasterDatabase": "localmaster", "scheduler": "scheduler", "UserTrackingDatabase": "usertracking"}
+CHAT_TABLES = ("message", "room")
+# emptied after security is copied: mail subscriptions a lane would fight over, sessions, one-time tokens
+SECURITY_SCRUB = ("ms_graph_subscription", "ms_graph_credential", "session_share", "token", "password_reset")
+PG_SCHEMA_RE = re.compile(r"[?&;]currentSchema=([A-Za-z0-9_]+)")
+
+
+def smss_value(text: str, key: str) -> str:
+    m = re.search(rf"(?m)^{key}[ \t]+(.*)$", text)
+    return m.group(1).strip() if m else ""
+
+
+def discover_lane_dbs() -> dict[str, dict]:
+    # databases the lane's engines use, read from runtime-base connection lines only
+    found: dict[str, dict] = {}
+    for smss in sorted((RUNTIME_BASE / "db").glob("*.smss")):
+        text = smss.read_text(encoding="utf-8", errors="replace")
+        url = smss_value(text, "CONNECTION_URL")
+        if url.startswith("jdbc:h2") and smss.stem in H2_DB_KEYS:
+            found.setdefault(H2_DB_KEYS[smss.stem], {"kind": "h2", "engines": []})["engines"].append(smss.stem)
+        elif PG_EXACT_URL_RE.search(url):
+            m = PG_SCHEMA_RE.search(url)
+            schema = (m.group(1) if m else (smss_value(text, "SCHEMA") or "public")).lower()
+            found.setdefault(schema, {"kind": "pg", "engines": []})["engines"].append(smss.stem)
+    return found
+
+
+def parse_db_plan(text: str, origin: str) -> dict[str, str]:
+    rules: dict[str, str] = {}
+    for item in re.split(r"[\s,]+", text.strip()):
+        if not item:
+            continue
+        key, sep, setting = item.partition(":")
+        if not sep or setting not in DB_SETTINGS:
+            die(f"Bad database plan entry '{item}' in {origin}. Use <database>:<setting> with setting one of {', '.join(DB_SETTINGS)}.")
+        rules[key.strip().lower()] = setting
+    return rules
+
+
+def resolve_db_plan(override: str | None = None, stored: dict | None = None, with_rooms: bool = False) -> dict:
+    dbs = discover_lane_dbs()
+    rules = parse_db_plan(CONFIG.get("LANE_DB_PLAN") or DEFAULT_DB_PLAN, f"LANE_DB_PLAN ({LANES_ENV})")
+    if stored:
+        rules.update(stored)
+    if override:
+        rules.update(parse_db_plan(override, "--db-plan"))
+    star = rules.get("*", "snapshot_copy")
+    plan: dict[str, str] = {}
+    errors: list[str] = []
+    warnings: list[str] = []
+    for key, info in sorted(dbs.items()):
+        explicit = key in rules
+        setting = rules.get(key, star)
+        if info["kind"] == "h2" and setting not in ("snapshot_copy", "empty"):
+            if explicit:
+                errors.append(f"{key}: H2 file database, only snapshot_copy or empty work (two servers cannot share or live-copy an open file).")
+            setting = "snapshot_copy"
+        if setting == "no_chats" and key != "modellogs":
+            if explicit:
+                errors.append(f"{key}: no_chats only applies to modellogs.")
+            setting = "snapshot_copy"
+        plan[key] = setting
+    for key in rules:
+        if key != "*" and key not in dbs:
+            warnings.append(f"{key}: no lane engine uses this database, ignored.")
+    if plan.get("security") == "shared":
+        errors.append("security: shared is refused. On startup a lane deletes security records for apps missing from its snapshot folders, which would delete them on main. Use fresh_copy.")
+    if plan.get("security") == "fresh_copy":
+        warnings.append("security: fresh copy of main's users and permissions. Apps made on main after the runtime-base snapshot are not in this lane's folders and are trimmed from the lane's copy on startup.")
+    if plan.get("security") == "empty":
+        warnings.append("security: empty, so no users. Register or create an admin to log in.")
+    shared = [k for k, v in plan.items() if v == "shared"]
+    if shared:
+        warnings.append(f"shared with main: {', '.join(shared)}. The lane writes to main's data, and your branch's schema changes run against main's tables.")
+    chats = plan.get("modellogs")
+    if with_rooms and chats in ("empty", "no_chats"):
+        warnings.append("--with-rooms copies room folders, but modellogs has no chat rows for them.")
+    if not with_rooms and chats in ("snapshot_copy", "fresh_copy"):
+        warnings.append("modellogs copies chat rows, but room folders are left empty (add --with-rooms).")
+    return {"plan": plan, "dbs": dbs, "errors": errors, "warnings": warnings}
+
+
+def pg_query(db: str, sql: str) -> list[list[str]]:
+    res = run([str(PG_BIN / "psql"), "-h", "localhost", "-U", "postgres", "-d", db, "-tA", "-F", "|", "-c", sql], capture=True, check=False)
+    if res.returncode != 0:
+        return []
+    return [line.split("|") for line in res.stdout.splitlines() if line]
+
+
+def template_exists() -> bool:
+    return bool(pg_query("postgres", f"SELECT 1 FROM pg_database WHERE datname = '{PG_TEMPLATE}'"))
+
+
+def schema_sizes(db: str) -> dict[str, int]:
+    rows = pg_query(db, "SELECT n.nspname, COALESCE(SUM(pg_total_relation_size(c.oid)), 0) FROM pg_namespace n "
+                        "LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r','m','p') GROUP BY 1")
+    sizes = {r[0]: int(r[1]) for r in rows}
+    chat = pg_query(db, "SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        f"WHERE n.nspname = 'modellogs' AND c.relname IN ({', '.join(repr(t) for t in CHAT_TABLES)})")
+    sizes["modellogs:chats"] = int(chat[0][0]) if chat else 0
+    return sizes
+
+
+def plan_rows(resolved: dict) -> list[dict]:
+    # one row per database with the bytes this plan copies
+    snap = schema_sizes(PG_TEMPLATE) if template_exists() else {}
+    live = schema_sizes("postgres")
+    rows = []
+    for key, setting in resolved["plan"].items():
+        info = resolved["dbs"][key]
+        size = None
+        if info["kind"] == "pg":
+            if setting == "snapshot_copy":
+                size = snap.get(key, 0)
+            elif setting == "fresh_copy":
+                size = live.get(key, 0)
+            elif setting == "no_chats":
+                size = max(snap.get(key, 0) - snap.get("modellogs:chats", 0), 0)
+            else:
+                size = 0
+        rows.append({"database": key, "kind": info["kind"], "setting": setting, "copyBytes": size, "engines": len(info["engines"])})
+    return rows
+
+
+def report_db_plan(resolved: dict) -> None:
+    rows = plan_rows(resolved)
+    total = sum(r["copyBytes"] or 0 for r in rows)
+    print(f"Database plan ({total / 1e6:.0f} MB to copy):")
+    for r in rows:
+        size = "" if r["copyBytes"] is None else f"{r['copyBytes'] / 1e6:8.1f} MB"
+        print(f"  {r['database']:<28} {r['setting']:<14} {size}")
+    for w in resolved["warnings"]:
+        print(f"  WARNING: {w}")
+    if resolved["errors"]:
+        die("Database plan refused:\n  " + "\n  ".join(resolved["errors"]))
+
+
+def pg_pipe(db_name: str, source: str, schemas: list[str], schema_only: bool = False, skip_data: list[str] | None = None) -> None:
+    if not schemas:
+        return
+    dump_cmd = [str(PG_BIN / "pg_dump"), "-h", "localhost", "-U", "postgres", "--no-owner", "--no-privileges"]
+    if schema_only:
+        dump_cmd.append("--schema-only")
+    for s in schemas:
+        dump_cmd += ["-n", s]
+    for t in skip_data or []:
+        dump_cmd.append(f"--exclude-table-data={t}")
+    dump_cmd.append(source)
+    dump = subprocess.Popen(dump_cmd, stdout=subprocess.PIPE)
+    load = subprocess.Popen(
+        [str(PG_BIN / "psql"), "-q", "-v", "ON_ERROR_STOP=1", "-h", "localhost", "-U", "postgres", "-d", db_name],
+        stdin=dump.stdout, stdout=subprocess.DEVNULL,
+    )
+    assert dump.stdout is not None
+    dump.stdout.close()
+    load.wait()
+    dump.wait()
+    if dump.returncode != 0 or load.returncode != 0:
+        raise RuntimeError(f"copying {', '.join(schemas)} from {source}: pg_dump={dump.returncode}, psql={load.returncode}")
+
+
+def scrub_security(db_name: str) -> None:
+    names = ", ".join(f"'{t}'" for t in SECURITY_SCRUB)
+    sql = ("DO $$DECLARE t text; BEGIN FOREACH t IN ARRAY ARRAY[" + names + "] LOOP "
+           "IF to_regclass('security.' || t) IS NOT NULL THEN EXECUTE format('DELETE FROM security.%I', t); END IF; "
+           "END LOOP; END$$;")
+    run([str(PG_BIN / "psql"), "-q", "-h", "localhost", "-U", "postgres", "-d", db_name, "-c", sql], check=True, capture=True)
+
+
+def provision_lane_db(db_name: str, resolved: dict, allow_recreate: bool = False) -> None:
+    plan = resolved["plan"]
+    pg = {k: v for k, v in plan.items() if resolved["dbs"][k]["kind"] == "pg"}
+    has_template = template_exists()
+    if pg and all(v == "snapshot_copy" for v in pg.values()) and has_template:
+        create_pg_db(db_name, allow_recreate=allow_recreate)  # whole template: one fast clone
+    else:
+        assert_safe_db_name(db_name)
+        if pg_query("postgres", f"SELECT 1 FROM pg_database WHERE datname = '{db_name}'"):
+            if not allow_recreate:
+                die(f"Postgres DB '{db_name}' already exists (refusing to adopt unowned database). Drop it manually or pick another lane name.")
+            drop_pg_db(db_name)
+        snap_src = PG_TEMPLATE if has_template else "postgres"
+        if not has_template:
+            print(f"No '{PG_TEMPLATE}' database; snapshot_copy reads from 'postgres' instead.")
+        t0 = time.monotonic()
+        run([str(PG_BIN / "createdb"), "-h", "localhost", "-U", "postgres", db_name], check=True)
+        try:
+            src_schemas = {r[0] for r in pg_query(snap_src, "SELECT nspname FROM pg_namespace")}
+            live_schemas = {r[0] for r in pg_query("postgres", "SELECT nspname FROM pg_namespace")}
+            snap = [k for k, v in pg.items() if v in ("snapshot_copy", "no_chats") and k in src_schemas]
+            fresh = [k for k, v in pg.items() if v == "fresh_copy" and k in live_schemas]
+            empty = [k for k, v in pg.items() if v == "empty" and k in src_schemas]
+            skip = [f"{k}.{t}" for k, v in pg.items() if v == "no_chats" for t in CHAT_TABLES]
+            print(f"Copying into '{db_name}': snapshot {len(snap)}, fresh {len(fresh)}, empty {len(empty)} schemas...")
+            pg_pipe(db_name, snap_src, snap, skip_data=skip)
+            pg_pipe(db_name, "postgres", fresh)  # one dump: all fresh schemas from the same moment
+            pg_pipe(db_name, snap_src, empty, schema_only=True)
+            # schemas an engine uses that the source does not have yet: SEMOSS creates tables, not schemas
+            missing = [k for k, v in pg.items() if v != "shared"]
+            run([str(PG_BIN / "psql"), "-q", "-h", "localhost", "-U", "postgres", "-d", db_name, "-c",
+                 "; ".join(f'CREATE SCHEMA IF NOT EXISTS "{k}"' for k in missing)], check=True, capture=True)
+        except Exception as exc:
+            run([str(PG_BIN / "dropdb"), "--if-exists", "-h", "localhost", "-U", "postgres", db_name], check=False)
+            die(f"Failed building lane database '{db_name}': {exc}")
+        print(f"Postgres DB '{db_name}' ready in {time.monotonic() - t0:.1f}s.")
+    if pg.get("security") in ("snapshot_copy", "fresh_copy"):
+        scrub_security(db_name)
+        print("Emptied mail subscriptions, sessions and one-time tokens in the lane's security copy.")
+
+
+def apply_h2_plan(task: str, plan: dict | None) -> None:
+    # empty H2 database: remove its files from the lane copy; SEMOSS creates a new one on startup
+    if not plan:
+        return
+    runtime = env_dir(task) / "runtime"
+    for engine, key in H2_DB_KEYS.items():
+        if plan.get(key) != "empty":
+            continue
+        for f in (runtime / "db" / engine).glob("*.db"):
+            f.unlink()
+        print(f"Emptied H2 database {key} ({engine}).")
+
+
 def clone_runtime(task: str, with_rooms: bool = False) -> None:
     if not RUNTIME_BASE.exists():
         die(f"Golden runtime base missing at {RUNTIME_BASE}.")
@@ -581,7 +809,10 @@ def render_initial_runtime_config(task: str, meta: dict) -> None:
         if not target_smss.exists():
             continue
         text = base_smss.read_text(encoding="utf-8", errors="replace").replace(old_home, str(runtime))
-        if PG_EXACT_URL_RE.search(text):
+        url = smss_value(text, "CONNECTION_URL")
+        schema_m = PG_SCHEMA_RE.search(url)
+        schema = (schema_m.group(1) if schema_m else (smss_value(text, "SCHEMA") or "public")).lower()
+        if PG_EXACT_URL_RE.search(text) and (meta.get("dbPlan") or {}).get(schema) != "shared":
             text = PG_EXACT_URL_RE.sub(f"localhost:5432/{db_name}", text)
             text = re.sub(r"(?m)^(DATABASE\s+)postgres\s*$", rf"\g<1>{db_name}", text)
         if base_smss.name in ("Collaboration.smss", "AuditLogs.smss"):
@@ -1049,6 +1280,10 @@ def cmd_new(args: argparse.Namespace) -> None:
                 die("No free side slot available (1..3). Park a running lane with `semoss-env down <task>` first.")
 
         db_name = pg_db_name(task) if (args.mode == "full" and args.db == "isolated") else "postgres"
+        resolved = None
+        if args.mode == "full" and args.db == "isolated":
+            resolved = resolve_db_plan(args.db_plan, with_rooms=args.with_rooms)
+            report_db_plan(resolved)
         created_wts: list[tuple[Path, Path, str | None]] = []
         repos: dict[str, dict] = {}
         try:
@@ -1078,7 +1313,8 @@ def cmd_new(args: argparse.Namespace) -> None:
                 "mode": args.mode,
                 "provisioned": False,
                 "slot": slot,
-                "dbMode": args.db,
+                "dbMode": ("mixed" if resolved and "shared" in resolved["plan"].values() else args.db),
+                "dbPlan": resolved["plan"] if resolved else None,
                 "dbOwned": False,  # Flip True ONLY after create_pg_db succeeds!
                 "postgresDb": db_name,
                 "redis": args.redis == "on",
@@ -1114,12 +1350,14 @@ def cmd_new(args: argparse.Namespace) -> None:
 
     clone_runtime(task, with_rooms=args.with_rooms)
     if args.db == "isolated":
-        create_pg_db(db_name, allow_recreate=False)
+        apply_h2_plan(task, meta.get("dbPlan"))
+        provision_lane_db(db_name, resolved, allow_recreate=False)
         with global_lock():
             meta["dbOwned"] = True
             save_meta(task, meta)
     else:
         print("WARNING: --db shared connects this lane to primary Postgres DB 'postgres' (read/write, including startup cleanup).")
+        print("WARNING: on startup the lane deletes security records for apps missing from its snapshot folders, on main. Prefer the default plan.")
 
     render_initial_runtime_config(task, meta)
     tc = env_dir(task) / "tomcat"
@@ -1491,9 +1729,16 @@ def cmd_reset_data(args: argparse.Namespace) -> None:
         if meta["mode"] != "full":
             die(f"Lane '{task}' is ui-only and has no runtime data.")
         stop_lane_processes(task, meta)
-        clone_runtime(task, with_rooms=args.with_rooms)
+        resolved = None
         if meta.get("dbOwned"):
-            create_pg_db(meta["postgresDb"], allow_recreate=True)
+            resolved = resolve_db_plan(args.db_plan, stored=meta.get("dbPlan"), with_rooms=args.with_rooms)
+            report_db_plan(resolved)
+            meta["dbPlan"] = resolved["plan"]
+            meta["dbMode"] = "mixed" if "shared" in resolved["plan"].values() else "isolated"
+        clone_runtime(task, with_rooms=args.with_rooms)
+        if resolved:
+            apply_h2_plan(task, meta["dbPlan"])
+            provision_lane_db(meta["postgresDb"], resolved, allow_recreate=True)
         render_initial_runtime_config(task, meta)
         save_meta(task, meta)
     print(f"Lane '{task}' data reset complete.")
@@ -1566,6 +1811,15 @@ def cmd_rm(args: argparse.Namespace) -> None:
         print(f"Removed lane '{task}'.")
 
 
+def cmd_db_plan(args: argparse.Namespace) -> None:
+    resolved = resolve_db_plan(args.db_plan, with_rooms=args.with_rooms)
+    if args.json:
+        print(json.dumps({"rows": plan_rows(resolved), "warnings": resolved["warnings"], "errors": resolved["errors"],
+                          "settings": list(DB_SETTINGS), "default": CONFIG.get("LANE_DB_PLAN") or DEFAULT_DB_PLAN}))
+        return
+    report_db_plan(resolved)
+
+
 def cmd_config(args: argparse.Namespace) -> None:
     # the page reads this instead of parsing the source
     values = {
@@ -1605,6 +1859,7 @@ def main() -> None:
     p_new.add_argument("--monolith", help="Attach existing Monolith worktree path (must not be primary checkout)")
     p_new.add_argument("--web", help="Attach existing SemossWeb worktree path")
     p_new.add_argument("--db", choices=["isolated", "shared"], default="isolated")
+    p_new.add_argument("--db-plan", help="Per-database settings over LANE_DB_PLAN, e.g. modellogs:snapshot_copy,themes:fresh_copy (settings: snapshot_copy fresh_copy empty no_chats shared)")
     p_new.add_argument("--redis", choices=["on", "off"], default="on")
     p_new.add_argument("--with-rooms", action="store_true")
     p_new.add_argument("--with-scheduler", action="store_true")
@@ -1634,6 +1889,12 @@ def main() -> None:
     p_ui.add_argument("--port", type=int)
     p_ui.set_defaults(func=cmd_ui)
 
+    p_plan = sub.add_parser("db-plan", help="Show what each lane database would get (sizes, warnings) without creating anything")
+    p_plan.add_argument("--db-plan", help="Per-database settings over LANE_DB_PLAN, e.g. modellogs:snapshot_copy,themes:fresh_copy (settings: snapshot_copy fresh_copy empty no_chats shared)")
+    p_plan.add_argument("--with-rooms", action="store_true")
+    p_plan.add_argument("--json", action="store_true")
+    p_plan.set_defaults(func=cmd_db_plan)
+
     p_cfg = sub.add_parser("config", help="Show the machine settings this kit resolved from lanes.env")
     p_cfg.add_argument("--json", action="store_true")
     p_cfg.set_defaults(func=cmd_config)
@@ -1644,6 +1905,7 @@ def main() -> None:
     p_rs = sub.add_parser("reset-data", help="Reset lane runtime files and owned Postgres DB from template")
     p_rs.add_argument("task")
     p_rs.add_argument("--with-rooms", action="store_true")
+    p_rs.add_argument("--db-plan", help="Per-database settings over LANE_DB_PLAN, e.g. modellogs:snapshot_copy,themes:fresh_copy (settings: snapshot_copy fresh_copy empty no_chats shared)")
     p_rs.set_defaults(func=cmd_reset_data)
 
     p_rm = sub.add_parser("rm", help="Tear down and delete a lane")
