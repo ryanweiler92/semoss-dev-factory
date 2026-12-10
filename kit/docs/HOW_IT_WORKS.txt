@@ -30,7 +30,7 @@ HOW "semoss-env new <task>" WORKS
        --semoss/--monolith/--web <path> attach an existing worktree (primary checkouts are refused).
      Write env.json (mode full|ui-only, slot, dbMode, postgresDb, redis, withScheduler, repos, deployedBuild). On any failure, unwind worktrees.
   3. Outside the lock (so other lanes aren't blocked): clone_runtime = copy runtime-base -> envs/<task>/runtime with an
-     APFS copy-on-write clone (cp -cR; ~84s), skip room/ unless --with-rooms, then rewrite every absolute path to the primary
+     APFS copy-on-write clone (cp -cR; ~60s), skip room/ unless --with-rooms and project node_modules unless --with-node-modules, then rewrite every absolute path to the primary
      Semoss dir inside *.smss/json/properties/prop/xml (ripgrep -l then in-place replace).
   4. DB: --db isolated (default) = createdb -T semoss_template semoss_<task>  (~71s; fallback: pg_dump|psql into temp DB then rename).
      --db shared = lane uses primary "postgres" DB read/write (warned). Only lane-owned DBs are ever dropped (PROTECTED_DBS guard).

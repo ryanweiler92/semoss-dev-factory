@@ -33,6 +33,9 @@ The tool finds its lanes root from `LANES_ROOT`, else the folder above `bin/` it
 
 Lane data (`envs/`, `runtime-base/`, `ui-jobs/`, `ui-proxies/`) stays in the lanes root.
 
+A lane's runtime is a copy of `runtime-base/` without chat room folders (`--with-rooms` adds them) and without
+project `node_modules` (`--with-node-modules` adds them; only needed to rebuild an app's client inside the lane).
+
 ## Lane databases
 
 Each database a lane's engines use gets one setting:

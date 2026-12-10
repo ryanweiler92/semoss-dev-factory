@@ -688,7 +688,31 @@ def apply_h2_plan(task: str, plan: dict | None) -> None:
         print(f"Emptied H2 database {key} ({engine}).")
 
 
-def clone_runtime(task: str, with_rooms: bool = False) -> None:
+def find_node_modules(base: Path) -> set[Path]:
+    # project client folders carry their own node_modules (about a quarter of the runtime files)
+    res = run(["find", str(base), "-type", "d", "-name", "node_modules", "-prune", "-print"], capture=True, check=False)
+    return {Path(line) for line in res.stdout.splitlines() if line.strip()}
+
+
+def clone_tree(src: Path, dst: Path, skip: set[Path]) -> int:
+    # APFS-clone src to dst, leaving out the dirs in skip; returns how many were left out
+    if src in skip:
+        return 1
+    if not any(src in s.parents for s in skip):
+        run(["cp", "-cR", str(src), str(dst)], check=True)
+        return 0
+    dst.mkdir(exist_ok=True)
+    left_out = 0
+    for child in sorted(src.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            left_out += clone_tree(child, dst / child.name, skip)
+        else:
+            run(["cp", "-cR", str(child), str(dst / child.name)], check=True)
+    shutil.copystat(src, dst)
+    return left_out
+
+
+def clone_runtime(task: str, with_rooms: bool = False, with_node_modules: bool = False) -> None:
     if not RUNTIME_BASE.exists():
         die(f"Golden runtime base missing at {RUNTIME_BASE}.")
     runtime = env_dir(task) / "runtime"
@@ -696,11 +720,13 @@ def clone_runtime(task: str, with_rooms: bool = False) -> None:
         shutil.rmtree(runtime)
     runtime.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
+    skip = set() if with_node_modules else find_node_modules(RUNTIME_BASE / "project")
+    left_out = 0
     for item in sorted(RUNTIME_BASE.iterdir()):
         if item.name == "room" and not with_rooms:
             (runtime / "room").mkdir(exist_ok=True)
             continue
-        run(["cp", "-cR", str(item), str(runtime / item.name)], check=True)
+        left_out += clone_tree(item, runtime / item.name, skip)
     (runtime / "redis").mkdir(exist_ok=True)
 
     # Rewrite absolute references to primary Semoss checkout across cloned text configs (fast rg scan, pruned walk fallback)
@@ -745,7 +771,7 @@ def clone_runtime(task: str, with_rooms: bool = False) -> None:
         if updated != text:
             p.write_bytes(updated.encode("utf-8", errors="surrogateescape"))
             rewritten += 1
-    print(f"APFS-cloned runtime home in {time.monotonic() - t0:.1f}s (path rewrite: {time.monotonic() - t_rw:.1f}s, {rewritten} config files; rooms={'copied' if with_rooms else 'empty'}).")
+    print(f"APFS-cloned runtime home in {time.monotonic() - t0:.1f}s (path rewrite: {time.monotonic() - t_rw:.1f}s, {rewritten} config files; rooms={'copied' if with_rooms else 'empty'}; node_modules={'copied' if with_node_modules else f'{left_out} left out'}).")
 
 
 def symlink_tracked_semoss_dirs(task: str, meta: dict) -> None:
@@ -1348,7 +1374,7 @@ def cmd_new(args: argparse.Namespace) -> None:
         print(f"Start Vite with: semoss-env ui {task} --package collaboration --backend 0")
         return
 
-    clone_runtime(task, with_rooms=args.with_rooms)
+    clone_runtime(task, with_rooms=args.with_rooms, with_node_modules=args.with_node_modules)
     if args.db == "isolated":
         apply_h2_plan(task, meta.get("dbPlan"))
         provision_lane_db(db_name, resolved, allow_recreate=False)
@@ -1735,7 +1761,7 @@ def cmd_reset_data(args: argparse.Namespace) -> None:
             report_db_plan(resolved)
             meta["dbPlan"] = resolved["plan"]
             meta["dbMode"] = "mixed" if "shared" in resolved["plan"].values() else "isolated"
-        clone_runtime(task, with_rooms=args.with_rooms)
+        clone_runtime(task, with_rooms=args.with_rooms, with_node_modules=args.with_node_modules)
         if resolved:
             apply_h2_plan(task, meta["dbPlan"])
             provision_lane_db(meta["postgresDb"], resolved, allow_recreate=True)
@@ -1862,6 +1888,7 @@ def main() -> None:
     p_new.add_argument("--db-plan", help="Per-database settings over LANE_DB_PLAN, e.g. modellogs:snapshot_copy,themes:fresh_copy (settings: snapshot_copy fresh_copy empty no_chats shared)")
     p_new.add_argument("--redis", choices=["on", "off"], default="on")
     p_new.add_argument("--with-rooms", action="store_true")
+    p_new.add_argument("--with-node-modules", action="store_true", help="Also copy project node_modules (left out by default; only needed to rebuild an app's client in the lane)")
     p_new.add_argument("--with-scheduler", action="store_true")
     p_new.add_argument("--no-build", action="store_true", help="Skip initial WAR build during new (builds on first up/reload after your edits)")
     p_new.add_argument("--fetch", action="store_true", help="Run `git fetch origin` before creating worktrees")
@@ -1905,6 +1932,7 @@ def main() -> None:
     p_rs = sub.add_parser("reset-data", help="Reset lane runtime files and owned Postgres DB from template")
     p_rs.add_argument("task")
     p_rs.add_argument("--with-rooms", action="store_true")
+    p_rs.add_argument("--with-node-modules", action="store_true", help="Also copy project node_modules")
     p_rs.add_argument("--db-plan", help="Per-database settings over LANE_DB_PLAN, e.g. modellogs:snapshot_copy,themes:fresh_copy (settings: snapshot_copy fresh_copy empty no_chats shared)")
     p_rs.set_defaults(func=cmd_reset_data)
 

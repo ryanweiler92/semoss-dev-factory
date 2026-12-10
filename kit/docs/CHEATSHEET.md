@@ -5,7 +5,7 @@ Run 2–3 SEMOSS branches side by side on macOS (Apple M4 Pro, 24 GB) without in
 **Tools:**
 - CLI: `$WS/.lanes/bin/semoss-env`
 - Lane Tomcat helper: `$WS/.lanes/bin/lane-tomcat.sh` *(requires `TOMCAT_BASE`; refuses to touch primary `:9090`)*
-- Golden closed runtime base: `$WS/.lanes/runtime-base/` (empty `room/`; APFS clone + config path rewrite measured at ~84s)
+- Golden closed runtime base: `$WS/.lanes/runtime-base/` (empty `room/`; APFS clone + config path rewrite ~60s; project `node_modules` left out unless `--with-node-modules`)
 - Postgres template DB: `semoss_template` (zero connections; `createdb -T` measured at ~71s)
 
 *(Optional: symlink `semoss-env` into `~/Documents/shortcuts/semoss-env` — already on `PATH` — or add `.lanes/bin` to `~/.zshrc`.)*
