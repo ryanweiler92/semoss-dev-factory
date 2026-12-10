@@ -1,7 +1,7 @@
 "use client"
 
 // One lane's own page: its state and controls on top, then tabs for what it is, its agent, its logs and its last command.
-import { ArrowLeftIcon, ExternalLinkIcon } from "lucide-react"
+import { ArrowLeftIcon, ChevronRightIcon, ExternalLinkIcon } from "lucide-react"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import * as React from "react"
@@ -9,22 +9,26 @@ import * as React from "react"
 import { Command, CopyButton, LaneLine, ago, useNow } from "@/components/lanes/bits"
 import { PromptButton, readJson, useJson } from "@/components/lanes/filters"
 import { JobPanel } from "@/components/lanes/job-output"
-import { StartAgent } from "@/components/lanes/launch"
 import { LaneControls } from "@/components/lanes/lane-controls"
 import { LaneLogs } from "@/components/lanes/lane-logs"
 import { IssueLine, LaneMark, RepoRow, VERBS, Warning, laneStatus, markText } from "@/components/lanes/lane-parts"
+import { StartAgent } from "@/components/lanes/launch"
+import { ExpandCollapse, GlowCard, StatusBeacon } from "@/components/lanes/motion-primitives"
 import { useLaneState } from "@/components/lanes/provider"
 import { Button } from "@/components/ui/button"
+import { HoverEffectGroup, HoverEffectItem } from "@/components/ui/card-hover-effect"
+import { MovingBorderContainer } from "@/components/ui/moving-border"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs"
 import { type Issue, type Lane, type Pull, agentInstructions, issuePrompt, reviewPrompt } from "@/lib/lanes/logic"
+import { cn } from "@/lib/utils"
 
 const TABS = ["overview", "agent", "logs", "activity"] as const
 type Tab = (typeof TABS)[number]
 
 function Back() {
   return (
-    <Link href="/" className="inline-flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
-      <ArrowLeftIcon aria-hidden className="size-4" />
+    <Link href="/" className="group/back inline-flex w-fit items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground">
+      <ArrowLeftIcon aria-hidden className="size-4 transition-transform duration-150 group-hover/back:-translate-x-0.5" />
       Board
     </Link>
   )
@@ -33,47 +37,52 @@ function Back() {
 function Overview({ lane, cli }: { lane: Lane; cli: string }) {
   const now = useNow()
   const full = lane.mode === "full"
+  const { tone } = laneStatus(lane)
+  const glowVariant = tone === "ready" ? "ready" : tone === "busy" ? "busy" : tone === "problem" ? "problem" : "lanes"
+
   return (
     <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_18rem]">
       <section aria-labelledby="code-title" className="flex flex-col gap-3">
         <h2 id="code-title" className="text-sm font-semibold">
           Code and data
         </h2>
-        <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 rounded-lg border bg-card p-4 text-sm">
-          {lane.repos
-            // a UI-only lane lists the main Semoss and Monolith checkouts, which it never touches
-            .filter((repo) => repo.role !== "main" || repo.name === "SemossWeb")
-            .map((repo) => (
-              <RepoRow key={repo.name} repo={repo} />
-            ))}
-          {full && lane.db && (
-            <>
-              <dt className="text-muted-foreground">Database</dt>
-              <dd className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-                <span className="font-mono text-[13px] wrap-anywhere">{lane.db}</span>
-                {lane.dbShared ? <Warning>the main server&apos;s own database</Warning> : <span>its own copy</span>}
-              </dd>
-              <dt className="text-muted-foreground">Server</dt>
-              <dd className="flex flex-wrap gap-x-3 gap-y-1">
-                <span>{lane.redis ? "own Redis" : "no Redis"}</span>
-                {lane.scheduler ? <Warning>runs scheduled jobs</Warning> : <span>scheduled jobs off</span>}
-              </dd>
-            </>
-          )}
-          <dt className="text-muted-foreground">Folder</dt>
-          <dd className="flex min-w-0 items-center gap-2">
-            <span className="truncate font-mono text-[13px]" title={lane.dir}>
-              {lane.dir.replace(/^\/Users\/[^/]+/, "~")}
-            </span>
-            <CopyButton className="-my-1" text={lane.dir} label="Copy the path of this lane's folder" />
-          </dd>
-          {ago(lane.createdAt, now) && (
-            <>
-              <dt className="text-muted-foreground">Made</dt>
-              <dd>{ago(lane.createdAt, now)}</dd>
-            </>
-          )}
-        </dl>
+        <GlowCard variant={glowVariant}>
+          <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 p-4 text-sm">
+            {lane.repos
+              // a UI-only lane lists the main Semoss and Monolith checkouts, which it never touches
+              .filter((repo) => repo.role !== "main" || repo.name === "SemossWeb")
+              .map((repo) => (
+                <RepoRow key={repo.name} repo={repo} />
+              ))}
+            {full && lane.db && (
+              <>
+                <dt className="text-muted-foreground">Database</dt>
+                <dd className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="font-mono text-[13px] wrap-anywhere">{lane.db}</span>
+                  {lane.dbShared ? <Warning>the main server&apos;s own database</Warning> : <span>its own copy</span>}
+                </dd>
+                <dt className="text-muted-foreground">Server</dt>
+                <dd className="flex flex-wrap gap-x-3 gap-y-1">
+                  <span>{lane.redis ? "own Redis" : "no Redis"}</span>
+                  {lane.scheduler ? <Warning>runs scheduled jobs</Warning> : <span>scheduled jobs off</span>}
+                </dd>
+              </>
+            )}
+            <dt className="text-muted-foreground">Folder</dt>
+            <dd className="flex min-w-0 items-center gap-2">
+              <span className="truncate font-mono text-[13px]" title={lane.dir}>
+                {lane.dir.replace(/^\/Users\/[^/]+/, "~")}
+              </span>
+              <CopyButton className="-my-1" text={lane.dir} label="Copy the path of this lane's folder" />
+            </dd>
+            {ago(lane.createdAt, now) && (
+              <>
+                <dt className="text-muted-foreground">Made</dt>
+                <dd>{ago(lane.createdAt, now)}</dd>
+              </>
+            )}
+          </dl>
+        </GlowCard>
         {(lane.servesMainWeb || !full) && (
           <div className="flex flex-col gap-2 text-sm">
             <p className="text-pretty">
@@ -90,22 +99,25 @@ function Overview({ lane, cli }: { lane: Lane; cli: string }) {
           Open
         </h2>
         {lane.links.length ? (
-          <div className="flex flex-col gap-1.5">
+          <HoverEffectGroup className="-m-1 flex flex-col gap-1">
             {lane.links.map((link) => (
-              <Button
-                key={link.label}
-                variant="outline"
-                className="justify-between"
-                nativeButton={false}
-                render={<a href={link.url} target="_blank" rel="noreferrer" aria-label={`${link.label} of ${lane.task}, opens in a new tab`} />}
-              >
-                {link.label}
-                <ExternalLinkIcon data-icon="inline-end" />
-              </Button>
+              <HoverEffectItem key={link.label} id={link.label} className="rounded-lg p-1" highlightClassName="rounded-lg bg-muted/75">
+                <Button
+                  variant="outline"
+                  className="w-full justify-between bg-card"
+                  nativeButton={false}
+                  render={<a href={link.url} target="_blank" rel="noreferrer" aria-label={`${link.label} of ${lane.task}, opens in a new tab`} />}
+                >
+                  {link.label}
+                  <ExternalLinkIcon data-icon="inline-end" />
+                </Button>
+              </HoverEffectItem>
             ))}
-          </div>
+          </HoverEffectGroup>
         ) : (
-          <p className="text-sm text-pretty text-muted-foreground">{full ? "Its pages are listed here while the lane is running." : "A UI-only lane has no server of its own."}</p>
+          <p className="rounded-xl border border-dashed p-4 text-sm text-pretty text-muted-foreground">
+            {full ? "Its pages are listed here while the lane is running." : "A UI-only lane has no server of its own."}
+          </p>
         )}
       </section>
     </div>
@@ -124,14 +136,18 @@ function AgentRuns({ task }: { task: string }) {
       {!data ? null : data.runs.length === 0 ? (
         <p className="text-sm text-muted-foreground">None yet. Start agent on the Agent tab opens one and is listed here.</p>
       ) : (
-        <ul className="flex flex-col divide-y overflow-hidden rounded-lg border bg-card text-sm">
-          {data.runs.map((run) => (
-            <li key={run.at} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 px-3.5 py-2">
-              <span className="w-24 shrink-0 text-muted-foreground tabular-nums">{ago(run.at, now) || "just now"}</span>
-              <span className="min-w-0 text-pretty">{run.note}</span>
-            </li>
-          ))}
-        </ul>
+        <GlowCard variant="lanes">
+          <HoverEffectGroup as="ul" className="flex flex-col divide-y text-sm" highlightClassName="rounded-none bg-muted/65">
+            {data.runs.map((run) => (
+              <HoverEffectItem key={run.at} id={run.at} as="li">
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 px-3.5 py-2.5">
+                  <span className="w-24 shrink-0 text-muted-foreground tabular-nums">{ago(run.at, now) || "just now"}</span>
+                  <span className="min-w-0 text-pretty">{run.note}</span>
+                </div>
+              </HoverEffectItem>
+            ))}
+          </HoverEffectGroup>
+        </GlowCard>
       )}
     </section>
   )
@@ -140,6 +156,8 @@ function AgentRuns({ task }: { task: string }) {
 function Agent({ lane, cli }: { lane: Lane; cli: string }) {
   const text = agentInstructions(lane, cli)
   const issue = lane.issue
+  const [showInstructions, setShowInstructions] = React.useState(false)
+
   return (
     <div className="flex flex-col gap-5">
       <div className="flex max-w-[72ch] flex-col gap-2 text-sm text-pretty">
@@ -186,13 +204,23 @@ function Agent({ lane, cli }: { lane: Lane; cli: string }) {
           <p className="text-sm text-muted-foreground">This lane has no instruction file yet. It gets one once it is fully made.</p>
         )}
       </div>
-      <details className="flex flex-col gap-2 text-sm">
-        <summary className="flex w-fit cursor-pointer flex-wrap items-baseline gap-x-3 rounded-md font-semibold marker:text-muted-foreground">
-          What the agent reads
+      <div className="flex flex-col gap-2 text-sm">
+        <button
+          type="button"
+          aria-expanded={showInstructions}
+          onClick={() => setShowInstructions((prev) => !prev)}
+          className="inline-flex w-fit cursor-pointer flex-wrap items-center gap-x-2 rounded-md font-semibold transition-colors hover:text-foreground/80"
+        >
+          <ChevronRightIcon aria-hidden className={cn("size-4 text-muted-foreground transition-transform duration-150", showInstructions && "rotate-90")} />
+          <span>What the agent reads</span>
           {lane.instructions && <span className="font-mono text-xs font-normal text-muted-foreground">{lane.instructions.replace(/^\/Users\/[^/]+/, "~")}</span>}
-        </summary>
-        <pre className="mt-2 max-h-[32rem] overflow-auto rounded-md bg-muted px-4 py-3 font-mono text-xs leading-5 break-words whitespace-pre-wrap">{text}</pre>
-      </details>
+        </button>
+        <ExpandCollapse open={showInstructions}>
+          <pre className="mt-1 max-h-[32rem] overflow-auto rounded-lg border bg-muted px-4 py-3 font-mono text-xs leading-5 break-words whitespace-pre-wrap">
+            {text}
+          </pre>
+        </ExpandCollapse>
+      </div>
     </div>
   )
 }
@@ -208,29 +236,42 @@ export function LaneView({ task }: { task: string }) {
 
   if (!lane) {
     const job = state.strayJobs.find((other) => other.lane === task)
+    const jobRunning = job?.status === "running"
     return (
       <div className="flex flex-col gap-6">
         <Back />
         <header className="flex items-center gap-3">
-          <LaneMark tone={job?.status === "running" ? "busy" : "problem"}>new</LaneMark>
+          <LaneMark tone={jobRunning ? "busy" : "problem"}>new</LaneMark>
           <div>
             <h1 className="text-2xl font-bold tracking-tight">{task}</h1>
             <p className="text-sm text-muted-foreground">
-              {job?.status === "running" ? `${VERBS[job.action] ?? "Working"}... The lane appears here as soon as its folder exists.` : job ? "This lane was not created." : "There is no lane with this name."}
+              {jobRunning ? `${VERBS[job.action] ?? "Working"}... The lane appears here as soon as its folder exists.` : job ? "This lane was not created." : "There is no lane with this name."}
             </p>
           </div>
         </header>
         {job ? (
-          <div className="rounded-lg border bg-card">
-            {job.status === "running" && <LaneLine busy />}
-            <JobPanel key={job.id} job={job}>
-              {job.status !== "running" && job.action === "new" && (
-                <Button variant="outline" size="sm" nativeButton={false} render={<Link href={`/new?retry=${task}`} />}>
-                  Edit and try again
-                </Button>
-              )}
-            </JobPanel>
-          </div>
+          jobRunning ? (
+            <MovingBorderContainer
+              borderRadius="0.75rem"
+              duration={2800}
+              containerClassName="w-full"
+              borderClassName="size-32 bg-[radial-gradient(var(--busy)_35%,transparent_65%)] opacity-90"
+              className="block w-full border border-busy/35 bg-card"
+            >
+              <LaneLine busy />
+              <JobPanel key={job.id} job={job} />
+            </MovingBorderContainer>
+          ) : (
+            <GlowCard variant="problem">
+              <JobPanel key={job.id} job={job}>
+                {job.action === "new" && (
+                  <Button variant="outline" size="sm" nativeButton={false} render={<Link href={`/new?retry=${task}`} />}>
+                    Edit and try again
+                  </Button>
+                )}
+              </JobPanel>
+            </GlowCard>
+          )
         ) : (
           <Button className="w-fit" nativeButton={false} render={<Link href="/" />}>
             Back to the board
@@ -250,7 +291,7 @@ export function LaneView({ task }: { task: string }) {
           <LaneMark tone={tone}>{markText(lane)}</LaneMark>
           <div className="flex min-w-0 flex-col gap-1">
             <h1 className="truncate text-2xl leading-tight font-bold tracking-tight">{lane.task}</h1>
-            <p className="flex flex-wrap gap-x-2 text-sm text-muted-foreground">
+            <p className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
               <span className="font-medium text-foreground">{word}</span>
               {detail && <span>{detail}</span>}
             </p>
@@ -270,7 +311,7 @@ export function LaneView({ task }: { task: string }) {
           {hasServer && <TabsTab value="logs">Logs</TabsTab>}
           <TabsTab value="activity">
             Activity
-            {busy && <span aria-label="running" className="size-2 rounded-full bg-busy" />}
+            {busy && <StatusBeacon tone="busy" className="size-2" />}
           </TabsTab>
         </TabsList>
         <TabsPanel value="overview">
@@ -292,9 +333,9 @@ export function LaneView({ task }: { task: string }) {
                 Last command
               </h2>
               {lane.job ? (
-                <div className="rounded-lg border bg-card">
+                <GlowCard variant={lane.job.status === "running" ? "busy" : lane.job.status === "done" ? "ready" : "problem"}>
                   <JobPanel key={lane.job.id} job={lane.job} />
-                </div>
+                </GlowCard>
               ) : (
                 <p className="text-sm text-muted-foreground">Start, Stop, Reload and the other lane buttons show their output here. None has been used for this lane yet.</p>
               )}

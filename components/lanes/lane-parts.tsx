@@ -2,9 +2,11 @@
 
 // What a lane is doing, and the small pieces every view of a lane uses.
 import { ExternalLinkIcon } from "lucide-react"
+import { motion } from "motion/react"
 import * as React from "react"
 
 import { CopyButton } from "@/components/lanes/bits"
+import { StatusBeacon } from "@/components/lanes/motion-primitives"
 import { type IssueLink, type Lane, MAIN_PORT, type RepoInfo, issueName, linkUrl, slotPorts } from "@/lib/lanes/logic"
 import { cn } from "@/lib/utils"
 
@@ -20,9 +22,9 @@ export const VERBS: Record<string, string> = {
 
 export type Tone = "ready" | "busy" | "problem" | "idle" | "outline"
 const TONES: Record<Tone, string> = {
-  ready: "bg-ready text-ready-foreground",
-  busy: "bg-busy text-busy-foreground",
-  problem: "bg-destructive text-destructive-foreground",
+  ready: "bg-ready text-ready-foreground shadow-xs",
+  busy: "bg-busy text-busy-foreground shadow-xs",
+  problem: "bg-destructive text-destructive-foreground shadow-xs",
   idle: "bg-muted text-foreground",
   outline: "border border-foreground/45",
 }
@@ -59,23 +61,25 @@ export function laneColumn(lane: Lane): "running" | "parked" | "attention" {
 /** The block that leads a lane: its port, in the colour of its state. */
 export function LaneMark({ tone, small, children }: { tone: Tone; small?: boolean; children: React.ReactNode }) {
   return (
-    <span
+    <motion.span
       aria-hidden
+      layout
+      transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
       className={cn(
-        "flex shrink-0 items-center justify-center rounded-md font-mono font-semibold tabular-nums",
+        "relative flex shrink-0 items-center justify-center rounded-md font-mono font-semibold tabular-nums transition-colors duration-200",
         small ? "h-7 min-w-12 px-1.5 text-xs" : "h-10 min-w-16 px-2 text-sm",
         TONES[tone]
       )}
     >
       {children}
-    </span>
+    </motion.span>
   )
 }
 
 export function Warning({ children }: { children: React.ReactNode }) {
   return (
-    <span className="inline-flex items-center gap-1.5">
-      <span aria-hidden className="size-2 shrink-0 rounded-full bg-busy" />
+    <span className="inline-flex items-center gap-1.5 rounded-full border border-busy/40 bg-busy/10 px-2 py-0.5 text-[11px] font-medium">
+      <StatusBeacon tone="busy" className="size-2" />
       {children}
     </span>
   )
@@ -127,8 +131,8 @@ export function IssueLine({ issue, className }: { issue: IssueLink; className?: 
       <span className="shrink-0 font-mono text-[13px] text-muted-foreground">
         {issue.pr ? "PR " : ""}#{issue.number}
       </span>
-      <span className="truncate underline decoration-foreground/25 group-hover/issue:decoration-foreground">{issue.title || issueName(issue)}</span>
-      <ExternalLinkIcon aria-hidden className="size-3.5 shrink-0 self-center text-muted-foreground" />
+      <span className="truncate underline decoration-foreground/25 transition-colors group-hover/issue:decoration-foreground">{issue.title || issueName(issue)}</span>
+      <ExternalLinkIcon aria-hidden className="size-3.5 shrink-0 self-center text-muted-foreground transition-transform duration-150 group-hover/issue:translate-x-0.5 group-hover/issue:-translate-y-0.5 group-hover/issue:text-foreground" />
     </a>
   )
 }

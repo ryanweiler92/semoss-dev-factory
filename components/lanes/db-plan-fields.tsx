@@ -1,11 +1,14 @@
 "use client"
 
-import { TriangleAlertIcon } from "lucide-react"
+import { ChevronRightIcon, TriangleAlertIcon } from "lucide-react"
 import * as React from "react"
 
+import { ExpandCollapse } from "@/components/lanes/motion-primitives"
 import { Button } from "@/components/ui/button"
 import { FieldDescription, FieldError, FieldLegend, FieldSet } from "@/components/ui/field"
+import { LoaderOne } from "@/components/ui/loader"
 import { DB_SETTING_LABELS, type DbPlanReport, type DbPlanRow, type DbSetting, dbSettingsFor } from "@/lib/lanes/logic"
+import { cn } from "@/lib/utils"
 
 // shown first; the rest fold under "Other app databases"
 const MAIN_DBS = ["security", "localmaster", "modellogs", "auditlogs", "themes", "prompt", "notification", "collaboration2", "scheduler", "usertracking"]
@@ -66,8 +69,16 @@ export function DbPlanFields({
   overrides: Record<string, DbSetting>
   onChange: (overrides: Record<string, DbSetting>) => void
 }) {
+  const [showOther, setShowOther] = React.useState(false)
   const set = (database: string, setting: DbSetting) => onChange({ ...overrides, [database]: setting })
-  if (report === null) return <FieldDescription>Reading the database plan...</FieldDescription>
+  if (report === null) {
+    return (
+      <FieldDescription className="inline-flex items-center gap-2">
+        <LoaderOne />
+        Reading the database plan...
+      </FieldDescription>
+    )
+  }
   if ("error" in report) return <FieldError>Could not read the database plan: {report.error}</FieldError>
 
   const main = MAIN_DBS.map((name) => report.rows.find((row) => row.database === name)).filter((row) => row !== undefined)
@@ -86,14 +97,24 @@ export function DbPlanFields({
         ))}
       </div>
       {other.length > 0 && (
-        <details className="text-sm">
-          <summary className="w-fit cursor-pointer font-medium marker:text-muted-foreground">Other app databases ({other.length})</summary>
-          <div className="mt-2 flex flex-col">
-            {other.map((row) => (
-              <Row key={row.database} row={row} onChange={(setting) => set(row.database, setting)} />
-            ))}
-          </div>
-        </details>
+        <div className="text-sm">
+          <button
+            type="button"
+            aria-expanded={showOther}
+            onClick={() => setShowOther((prev) => !prev)}
+            className="inline-flex w-fit cursor-pointer items-center gap-1.5 font-medium transition-colors hover:text-foreground/80"
+          >
+            <ChevronRightIcon aria-hidden className={cn("size-4 text-muted-foreground transition-transform duration-150", showOther && "rotate-90")} />
+            Other app databases ({other.length})
+          </button>
+          <ExpandCollapse open={showOther}>
+            <div className="mt-2 flex flex-col">
+              {other.map((row) => (
+                <Row key={row.database} row={row} onChange={(setting) => set(row.database, setting)} />
+              ))}
+            </div>
+          </ExpandCollapse>
+        </div>
       )}
       {report.warnings.map((warning) => (
         <p key={warning} className="flex items-start gap-2 text-sm leading-normal text-pretty">

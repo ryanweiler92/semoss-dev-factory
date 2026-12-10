@@ -228,3 +228,29 @@
     background-position-x: 18px;
   }
 }
+
+/* Aceternity cursor-tracking radial edge sheen on text inputs (disabled when reduced motion is preferred). */
+@media (prefers-reduced-motion: no-preference) {
+  .aceternity-input[data-glow]:not(:disabled):not([aria-invalid="true"]) {
+    border-color: transparent;
+    background-image:
+      linear-gradient(var(--background), var(--background)),
+      radial-gradient(
+        110px circle at var(--input-mx, 50%) var(--input-my, 50%),
+        var(--centerline),
+        color-mix(in oklch, var(--foreground) 35%, transparent) 65%
+      );
+    background-origin: border-box;
+    background-clip: padding-box, border-box;
+  }
+
+  .dark .aceternity-input[data-glow]:not(:disabled):not([aria-invalid="true"]) {
+    background-image:
+      linear-gradient(color-mix(in oklch, var(--card) 92%, var(--input)), color-mix(in oklch, var(--card) 92%, var(--input))),
+      radial-gradient(
+        120px circle at var(--input-mx, 50%) var(--input-my, 50%),
+        var(--centerline),
+        color-mix(in oklch, var(--foreground) 22%, transparent) 65%
+      );
+  }
+}

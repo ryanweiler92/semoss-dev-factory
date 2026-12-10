@@ -3,10 +3,12 @@
 // "Then start my agent": a lane made with this ticked gets the agent started by the page once its create command has finished.
 // The wish is kept in this browser so a reload does not lose it.
 import { TriangleAlertIcon, XIcon } from "lucide-react"
+import { AnimatePresence, motion } from "motion/react"
 import * as React from "react"
 
 import { readJson } from "@/components/lanes/filters"
 import { LaunchPicker, launchNow, useLauncher } from "@/components/lanes/launch"
+import { ExpandCollapse, FAST_EASE } from "@/components/lanes/motion-primitives"
 import { useLanes } from "@/components/lanes/provider"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
@@ -53,12 +55,12 @@ export function AgentOption({ checked, onChange }: { checked: boolean; onChange:
         <Checkbox checked={checked} onCheckedChange={onChange} />
         Then start my agent on it when the lane is ready
       </label>
-      {checked && (
-        <div className="ml-6 flex flex-col gap-1">
+      <ExpandCollapse open={checked}>
+        <div className="ml-6 flex flex-col gap-1 pt-0.5">
           <LaunchPicker launcher={launcher} />
           {noApp && <p className="text-sm text-destructive">That agent&apos;s desktop app is not installed. Pick a terminal.</p>}
         </div>
-      )}
+      </ExpandCollapse>
     </div>
   )
 }
@@ -115,19 +117,33 @@ export function AutoStart() {
     }
   }, [state])
 
-  if (!notes.length) return null
   return (
-    <div className="flex flex-col gap-2 px-4 pt-5 sm:px-8">
-      {notes.map((note) => (
-        <Alert key={note.task} variant={note.bad ? "destructive" : undefined} role="status">
-          {note.bad && <TriangleAlertIcon aria-hidden />}
-          <AlertTitle>{note.bad ? "Agent not started" : "Agent started"}</AlertTitle>
-          <AlertDescription>{note.text}</AlertDescription>
-          <Button variant="ghost" size="icon-sm" className="absolute top-2 right-2" aria-label="Dismiss" onClick={() => setNotes((old) => old.filter((other) => other !== note))}>
-            <XIcon />
-          </Button>
-        </Alert>
-      ))}
-    </div>
+    <AnimatePresence initial={false}>
+      {notes.length > 0 && (
+        <div className="flex flex-col gap-2 px-4 pt-5 sm:px-8">
+          <AnimatePresence initial={false}>
+            {notes.map((note) => (
+              <motion.div
+                key={note.task}
+                layout
+                initial={{ opacity: 0, y: -8, scale: 0.99 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -6, scale: 0.98 }}
+                transition={{ duration: 0.2, ease: FAST_EASE }}
+              >
+                <Alert variant={note.bad ? "destructive" : undefined} role="status">
+                  {note.bad && <TriangleAlertIcon aria-hidden />}
+                  <AlertTitle>{note.bad ? "Agent not started" : "Agent started"}</AlertTitle>
+                  <AlertDescription>{note.text}</AlertDescription>
+                  <Button variant="ghost" size="icon-sm" className="absolute top-2 right-2" aria-label="Dismiss" onClick={() => setNotes((old) => old.filter((other) => other !== note))}>
+                    <XIcon />
+                  </Button>
+                </Alert>
+              </motion.div>
+            ))}
+          </AnimatePresence>
+        </div>
+      )}
+    </AnimatePresence>
   )
 }

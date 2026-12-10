@@ -1,6 +1,7 @@
 "use client"
 
 // Drawing log text: one row per line, tinted by level, with search hits marked.
+import { motion } from "motion/react"
 import * as React from "react"
 
 import { type Level, highlightParts } from "@/lib/lanes/log-entries"
@@ -79,13 +80,14 @@ export function LevelToggles({ on, counts, onChange }: { on: Level[]; counts?: P
       {levels.map((level) => {
         const pressed = on.includes(level)
         return (
-          <button
+          <motion.button
             key={level}
             type="button"
+            whileTap={{ scale: 0.96 }}
             aria-pressed={pressed}
             onClick={() => onChange(pressed ? on.filter((other) => other !== level) : [...on, level])}
             className={cn(
-              "inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs font-medium text-muted-foreground hover:text-foreground aria-pressed:border-foreground aria-pressed:text-foreground",
+              "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground aria-pressed:border-foreground aria-pressed:text-foreground",
               level === "error" && "aria-pressed:bg-destructive/10",
               level === "warn" && "aria-pressed:bg-busy/15"
             )}
@@ -93,7 +95,7 @@ export function LevelToggles({ on, counts, onChange }: { on: Level[]; counts?: P
             <span aria-hidden className={cn("size-2 rounded-full", level === "error" ? "bg-destructive" : level === "warn" ? "bg-busy" : level === "info" ? "bg-foreground/40" : "border border-foreground/40")} />
             {LEVEL_LABELS[level]}
             {counts && <span className="font-mono tabular-nums">{counts[level] ?? 0}</span>}
-          </button>
+          </motion.button>
         )
       })}
     </div>
@@ -103,14 +105,15 @@ export function LevelToggles({ on, counts, onChange }: { on: Level[]; counts?: P
 /** A small on/off switch drawn as a button. */
 export function Toggle({ pressed, onChange, children, title }: { pressed: boolean; onChange: (on: boolean) => void; children: React.ReactNode; title?: string }) {
   return (
-    <button
+    <motion.button
       type="button"
+      whileTap={{ scale: 0.96 }}
       title={title}
       aria-pressed={pressed}
       onClick={() => onChange(!pressed)}
-      className="inline-flex h-7 items-center rounded-md border px-2 font-mono text-xs text-muted-foreground hover:text-foreground aria-pressed:border-foreground aria-pressed:bg-foreground aria-pressed:text-background"
+      className="inline-flex h-7 cursor-pointer items-center rounded-md border px-2 font-mono text-xs text-muted-foreground transition-colors hover:text-foreground aria-pressed:border-foreground aria-pressed:bg-foreground aria-pressed:text-background"
     >
       {children}
-    </button>
+    </motion.button>
   )
 }

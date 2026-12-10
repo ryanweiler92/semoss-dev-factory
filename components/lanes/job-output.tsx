@@ -1,10 +1,12 @@
 "use client"
 
-import { CircleCheckIcon, TriangleAlertIcon } from "lucide-react"
+import { ChevronDownIcon, CircleCheckIcon, TriangleAlertIcon } from "lucide-react"
 import * as React from "react"
 
 import { ago, secondsBetween, timer, took, useNow } from "@/components/lanes/bits"
+import { ExpandCollapse, StatusBeacon } from "@/components/lanes/motion-primitives"
 import { Button } from "@/components/ui/button"
+import { LoaderFive, LoaderOne } from "@/components/ui/loader"
 import type { JobSummary } from "@/lib/lanes/logic"
 import { cn } from "@/lib/utils"
 
@@ -87,7 +89,7 @@ export function JobPanel({ job, children }: { job: JobSummary; children?: React.
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
         <p className="flex min-w-0 items-start gap-2 text-sm">
           {running ? (
-            <span aria-hidden className="mt-1.5 size-2 shrink-0 rounded-full bg-busy" />
+            <StatusBeacon tone="busy" className="mt-1.5" />
           ) : job.status === "done" ? (
             <CircleCheckIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-ready" />
           ) : (
@@ -110,11 +112,14 @@ export function JobPanel({ job, children }: { job: JobSummary; children?: React.
           {children}
           <Button variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
             {open ? "Hide output" : "Show output"}
+            <ChevronDownIcon data-icon="inline-end" className={cn("transition-transform duration-150", open && "rotate-180")} />
           </Button>
         </div>
       </div>
       {!open && running && job.lastLine && <p className="truncate font-mono text-xs text-muted-foreground">{job.lastLine}</p>}
-      {open && <JobLog job={job} />}
+      <ExpandCollapse open={open}>
+        <JobLog job={job} />
+      </ExpandCollapse>
     </div>
   )
 }
@@ -155,7 +160,19 @@ function JobLog({ job }: { job: JobSummary }) {
   return (
     <div className="flex flex-col gap-1.5">
       <LogBox ref={box} onScroll={onScroll} text={text} label={`Output of ${job.title}`} className="max-h-72">
-        {text === null ? "Reading the output..." : job.status === "running" ? "Waiting for the first line of output..." : "This command printed nothing."}
+        {text === null ? (
+          <span className="inline-flex items-center gap-2">
+            <LoaderOne />
+            <LoaderFive text="Reading the output..." className="font-mono text-xs" />
+          </span>
+        ) : job.status === "running" ? (
+          <span className="inline-flex items-center gap-2">
+            <LoaderOne />
+            <span>Waiting for the first line of output...</span>
+          </span>
+        ) : (
+          "This command printed nothing."
+        )}
       </LogBox>
       {unreadable && (
         <p role="status" className="text-sm">

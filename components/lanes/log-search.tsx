@@ -2,15 +2,18 @@
 
 // Search one lane's logs or several lanes at once. A result is a whole entry: an error with its stack trace.
 import { ChevronDownIcon, ChevronUpIcon, SearchIcon } from "lucide-react"
+import { motion } from "motion/react"
 import Link from "next/link"
 import * as React from "react"
 
 import { CopyButton } from "@/components/lanes/bits"
 import { Segmented, readJson } from "@/components/lanes/filters"
 import { LevelToggles, LogRow, Toggle, logTime } from "@/components/lanes/log-view"
+import { ExpandCollapse, FAST_EASE } from "@/components/lanes/motion-primitives"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
+import { LoaderFive, LoaderOne } from "@/components/ui/loader"
 import { type Level, makeMatcher, readLines } from "@/lib/lanes/log-entries"
 import type { FileResult, Hit, LogFileInfo } from "@/lib/lanes/log-search"
 
@@ -60,7 +63,14 @@ function Around({ task, hit, matcher, wrap }: { task: string; hit: Hit; matcher:
     box.current?.querySelector("[data-focus]")?.scrollIntoView({ block: "center" })
   }, [view])
 
-  if (view === null) return <p className="px-3 py-2 text-xs text-muted-foreground">Reading the file around this entry...</p>
+  if (view === null) {
+    return (
+      <div className="flex items-center gap-2 border-t px-3 py-2.5 text-xs text-muted-foreground">
+        <LoaderOne />
+        <span>Reading the file around this entry...</span>
+      </div>
+    )
+  }
   if ("error" in view) return <p className="px-3 py-2 text-xs text-destructive">{view.error}</p>
   const first = view.lines[0]?.offset ?? 0
   const lastLine = view.lines[view.lines.length - 1]
@@ -112,7 +122,12 @@ function HitCard({ task, hit, matcher, wrap, showLane }: { task: string; hit: Hi
   const shown = open || !long ? lines : lines.slice(0, 6)
   const where = `${hit.file}${hit.line ? `:${hit.line}` : ""}`
   return (
-    <li className="overflow-hidden rounded-md border bg-card">
+    <motion.li
+      initial={{ opacity: 0, y: 5 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.16, ease: FAST_EASE }}
+      className="overflow-hidden rounded-lg border bg-card transition-colors hover:border-foreground/25"
+    >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-1.5 text-xs">
         {hit.level === "error" && <span className="font-semibold text-destructive">error</span>}
         {hit.level === "warn" && <span className="font-semibold">warning</span>}
@@ -130,13 +145,15 @@ function HitCard({ task, hit, matcher, wrap, showLane }: { task: string; hit: Hi
           <LogRow key={index} text={line} level={index === 0 ? hit.level : null} matcher={matcher} wrap={wrap} continued={index > 0} />
         ))}
         {long && (
-          <button type="button" onClick={() => setOpen(!open)} className="px-3 py-0.5 font-mono text-xs text-muted-foreground underline hover:text-foreground">
+          <button type="button" onClick={() => setOpen(!open)} className="cursor-pointer px-3 py-0.5 font-mono text-xs text-muted-foreground underline hover:text-foreground">
             {open ? "Show less" : `Show all ${lines.length}${hit.cut ? "+" : ""} lines`}
           </button>
         )}
       </div>
-      {around && <Around task={task} hit={hit} matcher={matcher} wrap={wrap} />}
-    </li>
+      <ExpandCollapse open={around}>
+        {around && <Around task={task} hit={hit} matcher={matcher} wrap={wrap} />}
+      </ExpandCollapse>
+    </motion.li>
   )
 }
 
@@ -297,7 +314,10 @@ export function LogSearch({ tasks, initial, autoFocus }: { tasks: string[]; init
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b pb-2">
             <p role="status" className="text-sm">
               {ran.answers === null ? (
-                "Searching..."
+                <span className="inline-flex items-center gap-2.5">
+                  <LoaderOne />
+                  <LoaderFive text="Searching..." />
+                </span>
               ) : total === 0 ? (
                 "No entries match."
               ) : (

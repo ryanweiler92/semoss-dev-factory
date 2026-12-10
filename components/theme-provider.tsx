@@ -1,7 +1,8 @@
 "use client"
 
-import * as React from "react"
+import { MotionConfig } from "motion/react"
 import { ThemeProvider as NextThemesProvider, useTheme } from "next-themes"
+import * as React from "react"
 
 function ThemeProvider({
   children,
@@ -15,8 +16,10 @@ function ThemeProvider({
       disableTransitionOnChange
       {...props}
     >
-      <ThemeHotkey />
-      {children}
+      <MotionConfig reducedMotion="user">
+        <ThemeHotkey />
+        {children}
+      </MotionConfig>
     </NextThemesProvider>
   )
 }

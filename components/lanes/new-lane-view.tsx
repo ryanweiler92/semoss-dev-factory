@@ -10,6 +10,7 @@ import { refFromKey } from "@/components/lanes/issues-view"
 import { PageHeader } from "@/components/lanes/lane-parts"
 import { BLANK_DRAFT, type Draft, NewLaneForm } from "@/components/lanes/new-lane-form"
 import { useLaneState, useLanes } from "@/components/lanes/provider"
+import { LoaderFive, LoaderOne } from "@/components/ui/loader"
 import { type Issue, issueDraft, issueName } from "@/lib/lanes/logic"
 
 export function NewLaneView() {
@@ -77,9 +78,10 @@ export function NewLaneView() {
           }}
         />
       ) : (
-        <p role="status" className="text-sm text-muted-foreground">
-          Reading {issueRef ? issueName(issueRef) : "the issue"} from GitHub...
-        </p>
+        <div role="status" className="flex items-center gap-3 rounded-xl border bg-card p-5 text-sm">
+          <LoaderOne />
+          <LoaderFive text={`Reading ${issueRef ? issueName(issueRef) : "the issue"} from GitHub...`} />
+        </div>
       )}
     </div>
   )

@@ -1,11 +1,13 @@
 "use client"
 
 // Starting an agent from the page: pick which agent and where it opens (saved on this machine), then start it.
-import { PlayIcon } from "lucide-react"
+import { Loader2Icon, PlayIcon } from "lucide-react"
+import { AnimatePresence, motion } from "motion/react"
 import * as React from "react"
 
 import { Segmented, readJson } from "@/components/lanes/filters"
-import { Button } from "@/components/ui/button"
+import { FAST_EASE, GlowCard } from "@/components/lanes/motion-primitives"
+import { HoverBorderGradient } from "@/components/ui/hover-border-gradient"
 import { AGENTS, type AgentKey, type WhereKey } from "@/lib/lanes/launch"
 import type { Detected } from "@/lib/lanes/launcher"
 
@@ -96,16 +98,28 @@ export function StartAgent({ task, build, children }: { task: string; build: () 
   if (!found) return null
   if (!ready) return <p className="text-sm text-muted-foreground">{found.supported ? "No agent or terminal was found on this machine. Copy a prompt instead." : "Starting an agent from the page works on macOS only. Copy a prompt instead."}</p>
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2.5">
       <LaunchPicker launcher={launcher} />
       <div className="flex flex-wrap items-center gap-3">
-        <Button disabled={state.busy} onClick={start}>
-          <PlayIcon data-icon="inline-start" />
+        <HoverBorderGradient type="button" disabled={state.busy} onClick={start}>
+          {state.busy ? <Loader2Icon aria-hidden className="animate-spin" /> : <PlayIcon aria-hidden />}
           {state.busy ? "Starting" : state.note ? "Start another" : children}
-        </Button>
-        <p role="status" className="text-sm text-muted-foreground">
-          {state.note}
-        </p>
+        </HoverBorderGradient>
+        <AnimatePresence mode="wait">
+          {state.note && (
+            <motion.p
+              key={state.note}
+              role="status"
+              initial={{ opacity: 0, x: -4 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16, ease: FAST_EASE }}
+              className="text-sm text-muted-foreground"
+            >
+              {state.note}
+            </motion.p>
+          )}
+        </AnimatePresence>
         {state.error && (
           <p role="alert" className="text-sm text-destructive">
             {state.error}
@@ -121,28 +135,30 @@ export function LauncherSetup() {
   const launcher = useLauncher()
   const { found } = launcher
   return (
-    <section className="flex flex-col gap-3 rounded-lg border bg-card p-4 text-sm">
-      <div className="flex max-w-[64ch] flex-col gap-1">
-        <h2 className="text-base font-semibold">Agent launcher</h2>
-        <p className="text-pretty text-muted-foreground">
-          The Start agent button on a lane opens your agent in a terminal on the lane&apos;s folder, with the prompt filled in. The choice is saved on this machine only.
-        </p>
+    <GlowCard as="section" variant="lanes">
+      <div className="flex flex-col gap-3 p-4 text-sm">
+        <div className="flex max-w-[64ch] flex-col gap-1">
+          <h2 className="text-base font-semibold">Agent launcher</h2>
+          <p className="text-pretty text-muted-foreground">
+            The Start agent button on a lane opens your agent in a terminal on the lane&apos;s folder, with the prompt filled in. The choice is saved on this machine only.
+          </p>
+        </div>
+        {launcher.error && <p className="text-destructive">{launcher.error}</p>}
+        {found && !found.supported && <p>Opening an agent from the page works on macOS only.</p>}
+        {found?.supported && (
+          <>
+            <LaunchPicker launcher={launcher} />
+            <dl className="grid grid-cols-[7rem_minmax(0,1fr)] gap-x-4 gap-y-1.5">
+              <dt className="text-muted-foreground">Agents found</dt>
+              <dd>{found.agents.filter((option) => option.found).map((option) => option.label).join(", ") || "none"}</dd>
+              <dt className="text-muted-foreground">Where it opens</dt>
+              <dd>{found.wheres.filter((option) => option.found && option.key !== "desktop").map((option) => option.label).join(", ") || "no terminal found"}</dd>
+              <dt className="text-muted-foreground">Desktop apps</dt>
+              <dd>{found.agents.filter((option) => option.desktop).map((option) => AGENTS.find((a) => a.key === option.key)!.appLabel).join(", ") || "none"}</dd>
+            </dl>
+          </>
+        )}
       </div>
-      {launcher.error && <p className="text-destructive">{launcher.error}</p>}
-      {found && !found.supported && <p>Opening an agent from the page works on macOS only.</p>}
-      {found?.supported && (
-        <>
-          <LaunchPicker launcher={launcher} />
-          <dl className="grid grid-cols-[7rem_minmax(0,1fr)] gap-x-4 gap-y-1.5">
-            <dt className="text-muted-foreground">Agents found</dt>
-            <dd>{found.agents.filter((option) => option.found).map((option) => option.label).join(", ") || "none"}</dd>
-            <dt className="text-muted-foreground">Where it opens</dt>
-            <dd>{found.wheres.filter((option) => option.found && option.key !== "desktop").map((option) => option.label).join(", ") || "no terminal found"}</dd>
-            <dt className="text-muted-foreground">Desktop apps</dt>
-            <dd>{found.agents.filter((option) => option.desktop).map((option) => AGENTS.find((a) => a.key === option.key)!.appLabel).join(", ") || "none"}</dd>
-          </dl>
-        </>
-      )}
-    </section>
+    </GlowCard>
   )
 }

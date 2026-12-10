@@ -3,14 +3,17 @@
 // A lane's logs. Live: the newest lines of one file as they are written, tinted by level and filterable.
 // Search: every log file of the lane, whole entries, newest first.
 import { ArrowDownIcon, CheckIcon, SearchIcon } from "lucide-react"
+import { AnimatePresence, motion } from "motion/react"
 import * as React from "react"
 
 import { CopyButton } from "@/components/lanes/bits"
 import { Segmented } from "@/components/lanes/filters"
 import { LogSearch } from "@/components/lanes/log-search"
 import { LevelToggles, LogRow, Toggle } from "@/components/lanes/log-view"
+import { FAST_EASE } from "@/components/lanes/motion-primitives"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { LoaderFive, LoaderOne } from "@/components/ui/loader"
 import { type Level, makeMatcher, readLines } from "@/lib/lanes/log-entries"
 import type { Lane, LogPart } from "@/lib/lanes/logic"
 
@@ -263,7 +266,10 @@ function LogTail({ task, file, label, onList, onSearch }: { task: string; file: 
           className="h-[30rem] max-h-[70svh] min-h-32 resize-y overflow-auto rounded-md bg-muted py-2"
         >
           {tail === null ? (
-            <p className="px-3 font-mono text-xs text-foreground/70">Reading the log...</p>
+            <div className="flex items-center gap-2.5 px-3 py-1">
+              <LoaderOne />
+              <LoaderFive text="Reading the log..." className="font-mono text-xs" />
+            </div>
           ) : lines.length === 0 ? (
             <p className="px-3 font-mono text-xs text-foreground/70">Nothing has been written to this log yet.</p>
           ) : visible.length === 0 ? (
@@ -283,12 +289,22 @@ function LogTail({ task, file, label, onList, onSearch }: { task: string; file: 
             ))
           )}
         </div>
-        {pausedAt !== null && (
-          <Button size="sm" className="absolute right-4 bottom-3 shadow-md" onClick={jump}>
-            <ArrowDownIcon data-icon="inline-start" />
-            {total > pausedAt ? `${total - pausedAt} new line${total - pausedAt === 1 ? "" : "s"}` : "Jump to newest"}
-          </Button>
-        )}
+        <AnimatePresence>
+          {pausedAt !== null && (
+            <motion.div
+              initial={{ opacity: 0, y: 8, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 8, scale: 0.96 }}
+              transition={{ duration: 0.16, ease: FAST_EASE }}
+              className="absolute right-4 bottom-3"
+            >
+              <Button size="sm" className="shadow-md" onClick={jump}>
+                <ArrowDownIcon data-icon="inline-start" />
+                {total > pausedAt ? `${total - pausedAt} new line${total - pausedAt === 1 ? "" : "s"}` : "Jump to newest"}
+              </Button>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
       <p role="status" className="text-xs text-muted-foreground">
         {unreadable

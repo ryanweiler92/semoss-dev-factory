@@ -2,10 +2,12 @@
 
 // Pieces the list pages share: a segmented choice, a search box, a JSON read, and a button that copies a prompt.
 import { CheckIcon, CopyIcon, SearchIcon } from "lucide-react"
+import { motion } from "motion/react"
 import * as React from "react"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { StatefulButton } from "@/components/ui/stateful-button"
 import { type Block, type Inline, markdown } from "@/lib/lanes/markdown"
 import { cn } from "@/lib/utils"
 
@@ -33,7 +35,7 @@ export function useJson<T>(url: string | null): { data: T | null; error: string 
   return { data: current?.data ?? null, error: current?.error ?? null, loading: url !== null && current === null }
 }
 
-/** Radio buttons drawn as one segmented bar, so the arrow keys work as they do on any radio group. */
+/** Radio buttons drawn as one segmented bar with an Aceternity spring-sliding active pill. */
 export function Segmented<T extends string>({
   label,
   options,
@@ -47,15 +49,31 @@ export function Segmented<T extends string>({
 }) {
   const name = React.useId()
   return (
-    <div role="radiogroup" aria-label={label} className="inline-flex shrink-0 rounded-md border bg-card p-0.5">
-      {options.map((option) => (
-        <label key={option.value} className="cursor-pointer">
-          <input type="radio" name={name} className="peer sr-only" checked={value === option.value} onChange={() => onChange(option.value)} />
-          <span className="flex h-7 items-center rounded-[5px] px-2.5 text-sm whitespace-nowrap text-muted-foreground peer-checked:bg-foreground peer-checked:text-background peer-focus-visible:outline-2 peer-focus-visible:outline-offset-1 peer-focus-visible:outline-foreground hover:text-foreground peer-checked:hover:text-background">
-            {option.label}
-          </span>
-        </label>
-      ))}
+    <div role="radiogroup" aria-label={label} className="inline-flex shrink-0 rounded-lg border bg-card p-0.5 shadow-xs">
+      {options.map((option) => {
+        const active = value === option.value
+        return (
+          <label key={option.value} className="relative cursor-pointer">
+            <input type="radio" name={name} className="peer sr-only" checked={active} onChange={() => onChange(option.value)} />
+            {active && (
+              <motion.span
+                aria-hidden
+                layoutId={`segmented-pill-${name}`}
+                transition={{ type: "spring", stiffness: 480, damping: 36 }}
+                className="absolute inset-0 rounded-[6px] bg-asphalt shadow-xs dark:bg-foreground"
+              />
+            )}
+            <span
+              className={cn(
+                "relative z-10 flex h-7 items-center rounded-[6px] px-2.5 text-sm whitespace-nowrap transition-colors duration-150 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-1 peer-focus-visible:outline-foreground",
+                active ? "font-medium text-asphalt-foreground dark:text-background" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              {option.label}
+            </span>
+          </label>
+        )
+      })}
     </div>
   )
 }
@@ -79,13 +97,32 @@ export function SearchBox({ label, onSearch, className }: { label: string; onSea
   )
 }
 
-/** Builds a prompt when clicked (it may read GitHub first) and copies it. */
-export function PromptButton({ build, children, title, variant = "outline" }: { build: () => Promise<string>; children: React.ReactNode; title: string; variant?: "outline" | "default" }) {
-  const [result, setResult] = React.useState<"copied" | "failed" | null>(null)
+/** Builds a prompt when clicked (it may read GitHub first) and copies it with stateful motion feedback. */
+export function PromptButton({
+  build,
+  children,
+  title,
+  variant = "outline",
+}: {
+  build: () => Promise<string>
+  children: React.ReactNode
+  title: string
+  variant?: "outline" | "default"
+}) {
+  const [result, setResult] = React.useState<"loading" | "copied" | "failed" | null>(null)
   const [problem, setProblem] = React.useState<string | null>(null)
+  const resetRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  React.useEffect(() => {
+    return () => {
+      if (resetRef.current) clearTimeout(resetRef.current)
+    }
+  }, [])
 
   async function copy() {
+    if (resetRef.current) clearTimeout(resetRef.current)
     setProblem(null)
+    setResult("loading")
     const text = build()
     try {
       // handing the clipboard a promise keeps the click's permission while GitHub answers
@@ -97,16 +134,16 @@ export function PromptButton({ build, children, title, variant = "outline" }: { 
       setResult("failed")
       setProblem(await text.then(() => "The browser did not allow copying.", (failed: Error) => `Could not read it from GitHub. ${failed.message}`))
     }
-    setTimeout(() => setResult(null), 2000)
+    resetRef.current = setTimeout(() => setResult(null), 2000)
   }
 
-  const Icon = result === "copied" ? CheckIcon : CopyIcon
+  const status = result === "loading" ? "loading" : result === "copied" ? "success" : "idle"
+
   return (
     <>
-      <Button variant={variant} title={title} onClick={copy}>
-        <Icon data-icon="inline-start" />
+      <StatefulButton variant={variant} status={status} icon={<CopyIcon />} title={title} onClick={copy}>
         {result === "copied" ? "Copied" : result === "failed" ? "Could not copy" : children}
-      </Button>
+      </StatefulButton>
       {problem && (
         <p role="alert" className="basis-full text-sm text-destructive">
           {problem}

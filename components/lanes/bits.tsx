@@ -1,10 +1,10 @@
 "use client"
 
 // Small pieces the lane page shares: the lane line, copying, the clock, and sending a command.
-import { CheckIcon, CopyIcon } from "lucide-react"
+import { CopyIcon } from "lucide-react"
 import * as React from "react"
 
-import { Button } from "@/components/ui/button"
+import { StatefulButton } from "@/components/ui/stateful-button"
 import { cn } from "@/lib/utils"
 
 /** Road-marking dashes between a lane's parts; they run while `busy`. */
@@ -69,41 +69,68 @@ export async function sendCommand(body: Record<string, unknown>): Promise<string
   }
 }
 
-/** A button that copies `text`. With children it is a text button; without, an icon button named by `label`. */
+/** A button that copies `text` using Aceternity's StatefulButton micro-interaction. */
 export function CopyButton({
   text,
   label,
   children,
+  variant,
+  size,
   ...props
-}: { text: string; label: string } & Omit<React.ComponentProps<typeof Button>, "onClick">) {
+}: { text: string; label: string } & Omit<React.ComponentProps<typeof StatefulButton>, "onClick" | "icon" | "status">) {
   const [result, setResult] = React.useState<"copied" | "failed" | null>(null)
+  const resetRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  React.useEffect(() => {
+    return () => {
+      if (resetRef.current) clearTimeout(resetRef.current)
+    }
+  }, [])
+
   async function copy() {
+    if (resetRef.current) clearTimeout(resetRef.current)
     try {
       await navigator.clipboard.writeText(text)
       setResult("copied")
     } catch {
       setResult("failed")
     }
-    setTimeout(() => setResult(null), 2000)
+    resetRef.current = setTimeout(() => setResult(null), 2000)
   }
+
   const said = result === "copied" ? "Copied" : result === "failed" ? "Could not copy" : null
-  const Icon = result === "copied" ? CheckIcon : CopyIcon
+  const status = result === "copied" ? "success" : "idle"
+
   return children ? (
-    <Button variant="outline" title={label} {...props} onClick={copy}>
-      <Icon data-icon="inline-start" />
+    <StatefulButton
+      variant={variant ?? "outline"}
+      size={size ?? "default"}
+      status={status}
+      icon={<CopyIcon />}
+      title={label}
+      onClick={copy}
+      {...props}
+    >
       {said ?? children}
-    </Button>
+    </StatefulButton>
   ) : (
-    <Button variant="ghost" size="icon-sm" title={label} aria-label={said ?? label} {...props} onClick={copy}>
-      <Icon />
-    </Button>
+    <StatefulButton
+      variant={variant ?? "ghost"}
+      size={size ?? "icon-sm"}
+      status={status}
+      icon={<CopyIcon />}
+      title={label}
+      aria-label={said ?? label}
+      onClick={copy}
+      {...props}
+    />
   )
 }
 
 /** A command to run in a terminal, with a copy button. */
 export function Command({ text }: { text: string }) {
   return (
-    <div className="flex items-center gap-1 rounded-md bg-muted py-1 pr-1 pl-3">
+    <div className="flex items-center gap-1 rounded-md border border-border/70 bg-muted py-1 pr-1 pl-3 transition-colors hover:border-foreground/25">
       <code className="min-w-0 flex-1 font-mono text-[13px] leading-6 wrap-anywhere">{text}</code>
       <CopyButton text={text} label="Copy this command" />
     </div>

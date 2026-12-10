@@ -19,18 +19,19 @@ import {
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { StatefulButton } from "@/components/ui/stateful-button"
 import type { Lane } from "@/lib/lanes/logic"
 
 export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean }) {
   const { refresh } = useLanes()
-  const [sending, setSending] = React.useState(false)
+  const [sending, setSending] = React.useState<string | null>(null)
   const [error, setError] = React.useState<string | null>(null)
   const [asking, setAsking] = React.useState<"rm" | "reset-data" | null>(null)
   const [force, setForce] = React.useState(false)
 
   const full = lane.mode === "full"
   const busy = lane.job?.status === "running"
-  const locked = busy || sending
+  const locked = busy || sending !== null
   const canStart = lane.state === "stopped" || lane.state === "unknown"
   const canStop = lane.state === "ready" || lane.state === "starting" || lane.state === "unknown"
   // semoss-env refuses to remove these unless it is told to throw the changes away
@@ -45,43 +46,65 @@ export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean 
   }
   async function run(action: string, extra: Record<string, unknown> = {}) {
     setAsking(null)
-    setSending(true)
-    setError(await sendCommand({ action, task: lane.task, ...extra }))
-    setSending(false)
+    setSending(action)
+    const err = await sendCommand({ action, task: lane.task, ...extra })
+    setError(err)
+    setSending(null)
     refresh()
+    return !err
   }
 
   return (
     <>
       <div className="flex flex-wrap items-center gap-1.5">
         {!full || lane.state === "unfinished" ? (
-          <Button size={size} variant={full ? "destructive" : "outline"} disabled={locked} onClick={() => ask("rm")}>
-            <Trash2Icon data-icon="inline-start" />
+          <StatefulButton
+            size={size}
+            variant={full ? "destructive" : "outline"}
+            disabled={locked}
+            status={sending === "rm" ? "loading" : "idle"}
+            icon={<Trash2Icon />}
+            onClick={() => ask("rm")}
+          >
             Remove...
-          </Button>
+          </StatefulButton>
         ) : (
           <>
             {canStart && (
-              <Button size={size} disabled={locked} title="Start this lane with its last build" onClick={() => run("up")}>
-                <PlayIcon data-icon="inline-start" />
+              <StatefulButton
+                size={size}
+                disabled={locked}
+                status={sending === "up" ? "loading" : "idle"}
+                icon={<PlayIcon />}
+                title="Start this lane with its last build"
+                onClick={() => run("up")}
+              >
                 Start
-              </Button>
+              </StatefulButton>
             )}
-            <Button
+            <StatefulButton
               size={size}
               variant={canStart ? "outline" : "default"}
               disabled={locked}
+              status={sending === "reload" ? "loading" : "idle"}
+              icon={<RefreshCwIcon />}
               title={canStart ? "Build your code changes into this lane, then start it" : "Build your code changes into this lane and restart it"}
               onClick={() => run("reload")}
             >
-              <RefreshCwIcon data-icon="inline-start" />
               Reload
-            </Button>
+            </StatefulButton>
             {canStop && (
-              <Button size={size} variant="outline" disabled={locked} title="Stop this lane's server. Its code, files and database stay" onClick={() => run("down")}>
-                <SquareIcon data-icon="inline-start" />
+              <StatefulButton
+                size={size}
+                variant="outline"
+                disabled={locked}
+                status={sending === "down" ? "loading" : "idle"}
+                icon={<SquareIcon />}
+                title="Stop this lane's server. Its code, files and database stay"
+                onClick={() => run("down")}
+              >
                 Stop
-              </Button>
+              </StatefulButton>
             )}
             <DropdownMenu>
               <DropdownMenuTrigger disabled={locked} render={<Button variant="outline" size={compact ? "icon-sm" : "icon"} aria-label={`More actions for ${lane.task}`} />}>

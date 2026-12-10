@@ -1,16 +1,19 @@
 "use client"
 
 // One panel for an issue: make its lane and start the agent in one click, or, once the lane exists, start or reopen the agent.
-import { PlayIcon, SlidersHorizontalIcon } from "lucide-react"
+import { Loader2Icon, PlayIcon, SlidersHorizontalIcon } from "lucide-react"
 import Link from "next/link"
 import * as React from "react"
 
 import { AgentOption, queueAgent } from "@/components/lanes/auto-start"
 import { LaneLine, sendCommand } from "@/components/lanes/bits"
-import { StartAgent } from "@/components/lanes/launch"
 import { laneStatus } from "@/components/lanes/lane-parts"
+import { StartAgent } from "@/components/lanes/launch"
+import { GlowCard } from "@/components/lanes/motion-primitives"
 import { useLaneState, useLanes } from "@/components/lanes/provider"
 import { Button } from "@/components/ui/button"
+import { HoverBorderGradient } from "@/components/ui/hover-border-gradient"
+import { MovingBorderContainer } from "@/components/ui/moving-border"
 import { type Issue, issueDraft, issuePrompt, taskError } from "@/lib/lanes/logic"
 
 export function WorkOnIssue({ issue }: { issue: Issue }) {
@@ -49,8 +52,8 @@ export function WorkOnIssue({ issue }: { issue: Issue }) {
   if (lane) {
     const status = laneStatus(lane)
     const building = lane.job?.status === "running"
-    return (
-      <section aria-label="Work on this issue" className="flex flex-col gap-3 rounded-lg border bg-card p-4">
+    const inner = (
+      <div className="flex flex-col gap-3 p-4">
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
           <Link href={`/lanes/${lane.task}`} className="font-mono text-[13px] font-semibold underline underline-offset-2">
             {lane.task}
@@ -66,38 +69,57 @@ export function WorkOnIssue({ issue }: { issue: Issue }) {
         <Button variant="outline" size="sm" className="w-fit" nativeButton={false} render={<Link href={`/lanes/${lane.task}?tab=agent`} />}>
           Open lane
         </Button>
-      </section>
+      </div>
+    )
+    return building ? (
+      <MovingBorderContainer
+        as="section"
+        aria-label="Work on this issue"
+        borderRadius="0.75rem"
+        duration={2800}
+        containerClassName="w-full"
+        borderClassName="size-28 bg-[radial-gradient(var(--busy)_35%,transparent_65%)] opacity-90"
+        className="block w-full border border-busy/35 bg-card"
+      >
+        {inner}
+      </MovingBorderContainer>
+    ) : (
+      <GlowCard as="section" aria-label="Work on this issue" variant={status.tone === "ready" ? "ready" : "lanes"}>
+        {inner}
+      </GlowCard>
     )
   }
 
   return (
-    <section aria-label="Work on this issue" className="flex flex-col gap-3 rounded-lg border bg-card p-4">
-      <dl className="grid grid-cols-[5.5rem_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm">
-        <dt className="text-muted-foreground">Lane</dt>
-        <dd className="font-mono text-[13px]">{draft.task}</dd>
-        <dt className="text-muted-foreground">Branch</dt>
-        <dd className="font-mono text-[13px] break-all">{draft.branch}</dd>
-        <dt className="text-muted-foreground">Starts from</dt>
-        <dd className="font-mono text-[13px]">origin/dev</dd>
-      </dl>
-      <AgentOption checked={thenAgent} onChange={setThenAgent} />
-      <div className="flex flex-wrap items-center gap-2">
-        <Button disabled={busy || Boolean(blocked)} title={blocked || undefined} onClick={make}>
-          <PlayIcon data-icon="inline-start" />
-          {busy ? "Starting" : thenAgent ? "Make the lane and start my agent" : "Make the lane"}
-        </Button>
-        <Button variant="outline" nativeButton={false} render={<Link href={`/new?issue=${key}`} />}>
-          <SlidersHorizontalIcon data-icon="inline-start" />
-          Change settings
-        </Button>
+    <GlowCard as="section" aria-label="Work on this issue" variant="lanes">
+      <div className="flex flex-col gap-3 p-4">
+        <dl className="grid grid-cols-[5.5rem_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm">
+          <dt className="text-muted-foreground">Lane</dt>
+          <dd className="font-mono text-[13px]">{draft.task}</dd>
+          <dt className="text-muted-foreground">Branch</dt>
+          <dd className="font-mono text-[13px] break-all">{draft.branch}</dd>
+          <dt className="text-muted-foreground">Starts from</dt>
+          <dd className="font-mono text-[13px]">origin/dev</dd>
+        </dl>
+        <AgentOption checked={thenAgent} onChange={setThenAgent} />
+        <div className="flex flex-wrap items-center gap-2">
+          <HoverBorderGradient type="button" disabled={busy || Boolean(blocked)} title={blocked || undefined} onClick={make}>
+            {busy ? <Loader2Icon aria-hidden className="animate-spin" /> : <PlayIcon aria-hidden />}
+            {busy ? "Starting" : thenAgent ? "Make the lane and start my agent" : "Make the lane"}
+          </HoverBorderGradient>
+          <Button variant="outline" nativeButton={false} render={<Link href={`/new?issue=${key}`} />}>
+            <SlidersHorizontalIcon data-icon="inline-start" />
+            Change settings
+          </Button>
+        </div>
+        {blocked && <p className="text-sm text-muted-foreground">{blocked}</p>}
+        {problem && (
+          <p role="alert" className="text-sm text-destructive">
+            {problem}
+          </p>
+        )}
+        <p className="text-sm text-pretty text-muted-foreground">Builds SEMOSS on its own port, which takes a few minutes. The agent opens by itself when it is done.</p>
       </div>
-      {blocked && <p className="text-sm text-muted-foreground">{blocked}</p>}
-      {problem && (
-        <p role="alert" className="text-sm text-destructive">
-          {problem}
-        </p>
-      )}
-      <p className="text-sm text-pretty text-muted-foreground">Builds SEMOSS on its own port, which takes a few minutes. The agent opens by itself when it is done.</p>
-    </section>
+    </GlowCard>
   )
 }

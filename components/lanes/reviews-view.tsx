@@ -1,7 +1,8 @@
 "use client"
 
 // Open pull requests to review: the list, the picked one, and a read-only review prompt for an agent.
-import { ExternalLinkIcon, GitPullRequestArrowIcon } from "lucide-react"
+import { ExternalLinkIcon, GitPullRequestArrowIcon, Loader2Icon } from "lucide-react"
+import { motion } from "motion/react"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import * as React from "react"
@@ -10,10 +11,15 @@ import { AgentOption, queueAgent } from "@/components/lanes/auto-start"
 import { ago, sendCommand, useNow } from "@/components/lanes/bits"
 import { GithubText, Label, PromptButton, SearchBox, Segmented, readJson, useJson } from "@/components/lanes/filters"
 import { PasteLink, REPO_OPTIONS, refFromKey } from "@/components/lanes/issues-view"
-import { StartAgent } from "@/components/lanes/launch"
 import { PageHeader } from "@/components/lanes/lane-parts"
+import { StartAgent } from "@/components/lanes/launch"
+import { FAST_EASE, GlowCard } from "@/components/lanes/motion-primitives"
 import { useLaneState } from "@/components/lanes/provider"
 import { Button } from "@/components/ui/button"
+import { HoverEffectGroup, HoverEffectItem } from "@/components/ui/card-hover-effect"
+import { DottedGlowBackground } from "@/components/ui/dotted-glow-background"
+import { HoverBorderGradient } from "@/components/ui/hover-border-gradient"
+import { LoaderFive, LoaderOne } from "@/components/ui/loader"
 import { GITHUB_REPOS, type Lane, type Pull, type PullFilter, type PullSummary, type RepoKey, issueName, reviewDraft, reviewPrompt, taskError } from "@/lib/lanes/logic"
 import { cn } from "@/lib/utils"
 
@@ -70,10 +76,10 @@ function ReviewInLane({ pull }: { pull: Pull }) {
 
   return (
     <>
-      <Button disabled={busy || Boolean(blocked)} onClick={make} title={blocked || undefined}>
-        <GitPullRequestArrowIcon data-icon="inline-start" />
+      <HoverBorderGradient type="button" disabled={busy || Boolean(blocked)} onClick={make} title={blocked || undefined}>
+        {busy ? <Loader2Icon aria-hidden className="animate-spin" /> : <GitPullRequestArrowIcon aria-hidden />}
         {busy ? "Starting" : "Review in a lane"}
-      </Button>
+      </HoverBorderGradient>
       <div className="basis-full empty:hidden">
         <AgentOption checked={thenAgent} onChange={setThenAgent} />
       </div>
@@ -93,13 +99,26 @@ function PullDetail({ pullKey }: { pullKey: string }) {
   const { data: pull, error, loading } = useJson<Pull>(ref ? `/api/pulls/${ref.repo}/${ref.number}` : null)
 
   if (!ref) return <p className="text-sm text-muted-foreground">That is not a pull request of these repos.</p>
-  if (loading) return <p role="status" className="text-sm text-muted-foreground">Reading {issueName(ref)} from GitHub...</p>
+  if (loading) {
+    return (
+      <div role="status" className="flex items-center gap-3 rounded-xl border bg-card p-5 text-sm">
+        <LoaderOne />
+        <LoaderFive text={`Reading ${issueName(ref)} from GitHub...`} />
+      </div>
+    )
+  }
   if (error || !pull) return <p role="alert" className="text-sm text-destructive">Could not read {issueName(ref)}. {error}</p>
   // a lane that already has this branch checked out can be used to try the change
   const made = reviewLane(state.lanes, pull)
   const lane = state.lanes.find((other) => other !== made && !other.issue?.pr && other.repos.some((repo) => repo.branch === pull.head && repo.role !== "main"))
   return (
-    <article aria-labelledby="pull-title" className="flex flex-col gap-4">
+    <motion.article
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.2, ease: FAST_EASE }}
+      aria-labelledby="pull-title"
+      className="flex flex-col gap-4"
+    >
       <div className="flex flex-col gap-2">
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
           <span className="font-mono text-[13px]">{issueName(pull)}</span>
@@ -156,8 +175,10 @@ function PullDetail({ pullKey }: { pullKey: string }) {
         Review in a lane checks this pull request out into its own lane (read-only, and it starts so you can try it), then your agent can run it. The prompt asks
         for findings only: no edits, no approval, no comments.
       </p>
-      <GithubText text={pull.body} className="rounded-lg border bg-card p-4" />
-    </article>
+      <GlowCard variant="lanes">
+        <GithubText text={pull.body} className="p-4" />
+      </GlowCard>
+    </motion.article>
   )
 }
 
@@ -189,9 +210,10 @@ export function ReviewsView() {
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,6fr)]">
         <section aria-label="Open pull requests" className="min-w-0">
           {loading ? (
-            <p role="status" className="text-sm text-muted-foreground">
-              Reading pull requests from GitHub...
-            </p>
+            <div role="status" className="flex items-center gap-3 rounded-xl border bg-card p-5 text-sm">
+              <LoaderOne />
+              <LoaderFive text="Reading pull requests from GitHub..." />
+            </div>
           ) : error || !data ? (
             <p role="alert" className="text-sm text-destructive">
               {error}
@@ -204,24 +226,37 @@ export function ReviewsView() {
                 </p>
               ))}
               {data.pulls.length === 0 ? (
-                <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+                <p className="rounded-xl border border-dashed p-4 text-sm text-muted-foreground">
                   {filter === "review" ? "Nobody is waiting on your review right now. Pick All open to see the rest." : "No open pull requests match."}
                 </p>
               ) : (
-                <ul className="flex flex-col overflow-hidden rounded-lg border bg-card">
+                <HoverEffectGroup
+                  as="ul"
+                  className="flex flex-col overflow-hidden rounded-xl border bg-card"
+                  highlightClassName="rounded-none bg-muted/65 dark:bg-muted/45"
+                >
                   {data.pulls.map((pull) => {
                     const key = `${pull.repo}-${pull.number}`
+                    const active = open === key
                     return (
-                      <li key={key} className="border-b last:border-b-0">
+                      <HoverEffectItem key={key} id={key} as="li" className="border-b last:border-b-0">
                         <button
                           type="button"
-                          aria-current={open === key ? "true" : undefined}
+                          aria-current={active ? "true" : undefined}
                           onClick={() => pick(key)}
                           className={cn(
-                            "flex w-full flex-col gap-1 px-3.5 py-2.5 text-left hover:bg-muted/60 focus-visible:-outline-offset-2",
-                            open === key && "bg-muted shadow-[inset_3px_0_0_var(--foreground)]"
+                            "relative flex w-full cursor-pointer flex-col gap-1 px-3.5 py-2.5 text-left transition-colors focus-visible:-outline-offset-2",
+                            active && "bg-muted/85"
                           )}
                         >
+                          {active && (
+                            <motion.span
+                              aria-hidden
+                              layoutId="picked-pull-indicator"
+                              transition={{ type: "spring", stiffness: 480, damping: 36 }}
+                              className="absolute inset-y-1.5 left-0 w-0.75 rounded-r-full bg-centerline"
+                            />
+                          )}
                           <span className="text-sm leading-snug font-medium text-pretty">{pull.title}</span>
                           <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
                             <span className="font-mono">{issueName(pull)}</span>
@@ -231,10 +266,10 @@ export function ReviewsView() {
                             {reviewLane(state.lanes, pull) && <Label tone="ready">lane {reviewLane(state.lanes, pull)!.task}</Label>}
                           </span>
                         </button>
-                      </li>
+                      </HoverEffectItem>
                     )
                   })}
-                </ul>
+                </HoverEffectGroup>
               )}
             </>
           )}
@@ -243,8 +278,17 @@ export function ReviewsView() {
           {open ? (
             <PullDetail key={open} pullKey={open} />
           ) : (
-            <div className="rounded-lg border border-dashed p-6 text-sm text-pretty text-muted-foreground">
-              Pick a pull request to read it here and copy a review prompt for your agent.
+            <div className="relative overflow-hidden rounded-xl border border-dashed p-6 text-sm text-pretty text-muted-foreground">
+              <DottedGlowBackground
+                gap={18}
+                radius={1}
+                color="rgba(120, 120, 130, 0.18)"
+                darkColor="rgba(220, 220, 230, 0.14)"
+                glowColor="rgba(218, 175, 45, 0.45)"
+                opacity={0.35}
+                speedScale={0.5}
+              />
+              <p className="relative z-10">Pick a pull request to read it here and copy a review prompt for your agent.</p>
             </div>
           )}
         </section>

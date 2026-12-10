@@ -1,14 +1,18 @@
 "use client"
 
 // The two things every lane starts from, and where this page looks for the tool.
+import { Loader2Icon } from "lucide-react"
 import * as React from "react"
 
-import { CopyButton, ago, sendCommand, useNow } from "@/components/lanes/bits"
+import { CopyButton, LaneLine, ago, sendCommand, useNow } from "@/components/lanes/bits"
 import { JobPanel } from "@/components/lanes/job-output"
-import { LauncherSetup } from "@/components/lanes/launch"
 import { PageHeader } from "@/components/lanes/lane-parts"
+import { LauncherSetup } from "@/components/lanes/launch"
+import { GlowCard, StatusBeacon } from "@/components/lanes/motion-primitives"
 import { useLaneState, useLanes } from "@/components/lanes/provider"
-import { Button } from "@/components/ui/button"
+import { HoverBorderGradient } from "@/components/ui/hover-border-gradient"
+import { MovingBorderContainer } from "@/components/ui/moving-border"
+import { StatefulButton } from "@/components/ui/stateful-button"
 import { type JobSummary, MAIN_PORT } from "@/lib/lanes/logic"
 
 function SetupRow({
@@ -18,6 +22,7 @@ function SetupRow({
   blocked,
   job,
   primary,
+  ready,
   children,
 }: {
   title: string
@@ -27,6 +32,7 @@ function SetupRow({
   blocked?: string | false
   job: JobSummary | null
   primary?: boolean
+  ready?: boolean
   children: React.ReactNode
 }) {
   const now = useNow()
@@ -39,16 +45,22 @@ function SetupRow({
 
   async function run() {
     setSending(true)
-    setError(await sendCommand({ action }))
+    const err = await sendCommand({ action })
+    setError(err)
     setSending(false)
     refresh()
+    return !err
   }
 
-  return (
-    <section className="overflow-hidden rounded-lg border bg-card">
+  const inner = (
+    <div>
+      {running && <LaneLine busy />}
       <div className="flex flex-wrap items-start justify-between gap-4 p-4">
         <div className="flex max-w-[64ch] flex-col gap-1 text-sm">
-          <h2 className="text-base font-semibold">{title}</h2>
+          <h2 className="flex items-center gap-2 text-base font-semibold">
+            {running ? <StatusBeacon tone="busy" /> : ready ? <StatusBeacon tone="ready" /> : null}
+            {title}
+          </h2>
           <p className="text-pretty text-muted-foreground">{children}</p>
           {blocked && <p className="text-pretty">{blocked}</p>}
           {error && (
@@ -57,16 +69,45 @@ function SetupRow({
             </p>
           )}
         </div>
-        <Button variant={primary ? "default" : "outline"} disabled={sending || running || Boolean(blocked)} onClick={run}>
-          {label}
-        </Button>
+        {primary ? (
+          <HoverBorderGradient type="button" disabled={sending || running || Boolean(blocked)} onClick={run}>
+            {(sending || running) && <Loader2Icon aria-hidden className="animate-spin" />}
+            {label}
+          </HoverBorderGradient>
+        ) : (
+          <StatefulButton
+            variant="outline"
+            status={sending || running ? "loading" : "idle"}
+            disabled={sending || running || Boolean(blocked)}
+            onClick={run}
+          >
+            {label}
+          </StatefulButton>
+        )}
       </div>
       {showJob && (
         <div className="border-t">
           <JobPanel key={job.id} job={job} />
         </div>
       )}
-    </section>
+    </div>
+  )
+
+  return running ? (
+    <MovingBorderContainer
+      as="section"
+      borderRadius="0.75rem"
+      duration={2800}
+      containerClassName="w-full"
+      borderClassName="size-32 bg-[radial-gradient(var(--busy)_35%,transparent_65%)] opacity-90"
+      className="block w-full border border-busy/35 bg-card"
+    >
+      {inner}
+    </MovingBorderContainer>
+  ) : (
+    <GlowCard as="section" variant={ready ? "ready" : "lanes"}>
+      {inner}
+    </GlowCard>
   )
 }
 
@@ -83,6 +124,7 @@ export function SetupView() {
         action="setup-runtime-base"
         label={runtimeBase ? "Refresh" : "Make runtime base"}
         primary={!runtimeBase}
+        ready={Boolean(runtimeBase)}
         blocked={mainUp}
         job={runtimeBaseJob}
       >
@@ -90,7 +132,13 @@ export function SetupView() {
           ? `The copy of the main server's files that lanes start from. Made ${ago(runtimeBase, now) || "earlier"}.`
           : "Not made yet. It is the copy of the main server's files that every new lane starts from, so no lane can be made without it."}
       </SetupRow>
-      <SetupRow title="Template database" action="setup-template-db" label={postgres.template ? "Rebuild" : "Make template database"} job={templateJob}>
+      <SetupRow
+        title="Template database"
+        action="setup-template-db"
+        label={postgres.template ? "Rebuild" : "Make template database"}
+        ready={Boolean(postgres.ok && postgres.template)}
+        job={templateJob}
+      >
         {!postgres.ok
           ? `Postgres did not answer: ${postgres.error}`
           : postgres.template
@@ -98,23 +146,25 @@ export function SetupView() {
             : "Not made yet. Lanes work without it, but each new lane then copies the main database the slow way."}
       </SetupRow>
       <LauncherSetup />
-      <section className="flex flex-col gap-2 rounded-lg border bg-card p-4 text-sm">
-        <h2 className="text-base font-semibold">Where things are</h2>
-        <dl className="grid grid-cols-[7rem_minmax(0,1fr)] gap-x-4 gap-y-2">
-          <dt className="text-muted-foreground">Lanes folder</dt>
-          <dd className="flex min-w-0 items-center gap-2">
-            <span className="truncate font-mono text-[13px]">{state.root}</span>
-            <CopyButton className="-my-1" text={state.root} label="Copy the path of the lanes folder" />
-          </dd>
-          <dt className="text-muted-foreground">Lane tool</dt>
-          <dd className="flex min-w-0 items-center gap-2">
-            <span className="truncate font-mono text-[13px]">{state.cli}</span>
-            <CopyButton className="-my-1" text={state.cli} label="Copy the path of semoss-env" />
-          </dd>
-          <dt className="text-muted-foreground">Settings</dt>
-          <dd className="font-mono text-[13px] wrap-anywhere">{state.root}/lanes.env</dd>
-        </dl>
-      </section>
+      <GlowCard as="section" variant="lanes">
+        <div className="flex flex-col gap-2 p-4 text-sm">
+          <h2 className="text-base font-semibold">Where things are</h2>
+          <dl className="grid grid-cols-[7rem_minmax(0,1fr)] gap-x-4 gap-y-2">
+            <dt className="text-muted-foreground">Lanes folder</dt>
+            <dd className="flex min-w-0 items-center gap-2">
+              <span className="truncate font-mono text-[13px]">{state.root}</span>
+              <CopyButton className="-my-1" text={state.root} label="Copy the path of the lanes folder" />
+            </dd>
+            <dt className="text-muted-foreground">Lane tool</dt>
+            <dd className="flex min-w-0 items-center gap-2">
+              <span className="truncate font-mono text-[13px]">{state.cli}</span>
+              <CopyButton className="-my-1" text={state.cli} label="Copy the path of semoss-env" />
+            </dd>
+            <dt className="text-muted-foreground">Settings</dt>
+            <dd className="font-mono text-[13px] wrap-anywhere">{state.root}/lanes.env</dd>
+          </dl>
+        </div>
+      </GlowCard>
     </div>
   )
 }
