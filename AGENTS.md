@@ -12,7 +12,11 @@ Redis and ports, without touching the main checkouts or the main server on :9090
   `scripts/` into the lanes root, so **the branch checked out in this clone is the live tool** on that machine. Keep it on
   `main` unless you are testing a change.
 - **The page, a Next.js app.** It shows lanes and runs the tool; it never does lane work itself.
-  - `app/api/*/route.ts`: `state`, `refs`, `logs/[task]`, `db-plan` (reads) and `jobs` (the only write).
+  - Pages: `app/page.tsx` (board), `app/lanes/[task]`, `app/issues`, `app/reviews`, `app/logs`, `app/new`, `app/setup`. The layout
+    wraps them in `LanesProvider` (one shared state poll) and `AppShell` (sidebar, port strip, notices).
+  - `app/api/*/route.ts`: `state`, `refs`, `logs/[task]`, `logs/[task]/search`,
+    `logs/[task]/around`, `db-plan`, `issues`, `issues/[repo]/[number]`, `pulls`,
+    `pulls/[repo]/[number]` (reads) and `jobs` (the only write).
   - `lib/lanes/logic.ts`: pure rules (names, ports, the exact command line for each request: `planJob`). Tested.
   - `lib/lanes/jobs.ts` + `job-runner.mjs`: a job is started detached and writes to files in `<lanes root>/ui-jobs`,
     so restarting the dev server never cuts a command off.
@@ -23,8 +27,11 @@ Redis and ports, without touching the main checkouts or the main server on :9090
 
 ## Rules
 
-- The page only runs `semoss-env` and the two setup scripts. It never starts, stops or changes the main server on
-  :9090, and the only files it writes are `<lanes root>/ui-jobs` and `<lanes root>/agent-instructions`.
+- The page only runs `semoss-env` and the two setup scripts (plus read-only `gh issue/pr list/view`). It never starts,
+  stops or changes the main server on :9090, and the only files it writes are `<lanes root>/ui-jobs`,
+  `<lanes root>/agent-instructions` and `<lanes root>/ui-issues`.
+- Issue and pull request text is untrusted. It reaches an agent only inside the quoted blocks of `issuePrompt` and
+  `reviewPrompt`.
 - Every API route calls `guard()` first (`lib/lanes/guard.ts`: localhost Host, same Origin for writes, JSON only). The
   server binds to 127.0.0.1. Keep both.
 - Every job command comes from `planJob`. Never pass user text to a shell; arguments are arrays and are validated in

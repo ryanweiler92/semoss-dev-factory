@@ -103,7 +103,7 @@ export function CopyButton({
 /** A command to run in a terminal, with a copy button. */
 export function Command({ text }: { text: string }) {
   return (
-    <div className="flex items-center gap-1 rounded-2xl bg-muted py-1 pr-1 pl-3">
+    <div className="flex items-center gap-1 rounded-md bg-muted py-1 pr-1 pl-3">
       <code className="min-w-0 flex-1 font-mono text-[13px] leading-6 wrap-anywhere">{text}</code>
       <CopyButton text={text} label="Copy this command" />
     </div>

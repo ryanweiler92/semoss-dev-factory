@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { type ControllerState, type DbSetting, REPO_KEYS, REPO_NAMES, type RepoKey, branchError, refError, taskError } from "@/lib/lanes/logic"
+import { type ControllerState, type DbSetting, type IssueLink, REPO_KEYS, issueName, REPO_NAMES, type RepoKey, branchError, refError, taskError } from "@/lib/lanes/logic"
 
 export type Draft = {
   task: string
@@ -25,6 +25,8 @@ export type Draft = {
   withScheduler: boolean
   /** per-database choices over the lanes.env defaults */
   dbPlan: Record<string, DbSetting>
+  /** the GitHub issue this lane is for, when it was started from one */
+  issue?: IssueLink
 }
 export const BLANK_DRAFT: Draft = { task: "", branch: "", mode: "full", repos: ["semoss"], from: "origin/dev", fetch: true, sharedDb: false, noRedis: false, withScheduler: false, dbPlan: {} }
 
@@ -132,6 +134,7 @@ export function NewLaneForm({
       dbPlan: full && !draft.sharedDb && dbPlan !== "none" && Object.keys(draft.dbPlan ?? {}).length ? draft.dbPlan : undefined,
       redis: !draft.noRedis,
       withScheduler: draft.withScheduler,
+      issue: draft.issue,
       start,
     })
     setSending(false)
@@ -142,16 +145,22 @@ export function NewLaneForm({
   return (
     <form
       aria-labelledby={`${id}-title`}
-      className="rounded-3xl border bg-card p-4 text-card-foreground sm:p-6"
+      className="rounded-lg border bg-card p-4 text-card-foreground sm:p-6"
       onSubmit={(event) => {
         event.preventDefault()
         create(full)
       }}
     >
       <FieldGroup>
-        <h3 id={`${id}-title`} className="text-base font-semibold">
+        <h2 id={`${id}-title`} className="sr-only">
           New lane
-        </h3>
+        </h2>
+        {draft.issue && (
+          <p className="text-sm text-pretty">
+            For issue <span className="font-mono text-[13px]">{issueName(draft.issue)}</span>
+            {draft.issue.title && `: ${draft.issue.title}`}
+          </p>
+        )}
 
         <Field data-invalid={nameProblem ? true : undefined}>
           <FieldLabel htmlFor={`${id}-name`}>Name</FieldLabel>
@@ -179,7 +188,7 @@ export function NewLaneForm({
             {MODES.map((mode) => (
               <label
                 key={mode.value}
-                className="flex cursor-pointer items-start gap-3 rounded-2xl border border-foreground/45 p-3 has-checked:border-primary has-checked:bg-secondary has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-foreground"
+                className="flex cursor-pointer items-start gap-3 rounded-lg border border-foreground/30 p-3 has-checked:border-primary has-checked:bg-secondary has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-foreground"
               >
                 <input type="radio" name={`${id}-mode`} className="peer sr-only" checked={draft.mode === mode.value} onChange={() => set({ mode: mode.value })} />
                 <span
