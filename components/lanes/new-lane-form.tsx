@@ -3,13 +3,15 @@
 import { CheckIcon, TriangleAlertIcon } from "lucide-react"
 import * as React from "react"
 
+import { AgentOption, queueAgent } from "@/components/lanes/auto-start"
 import { sendCommand } from "@/components/lanes/bits"
+import { DbPlanFields, useDbPlan } from "@/components/lanes/db-plan-fields"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { type ControllerState, REPO_KEYS, REPO_NAMES, type RepoKey, branchError, refError, taskError } from "@/lib/lanes/logic"
+import { type ControllerState, type DbSetting, type IssueLink, REPO_KEYS, issueName, REPO_NAMES, type RepoKey, branchError, refError, taskError } from "@/lib/lanes/logic"
 
 export type Draft = {
   task: string
@@ -22,8 +24,12 @@ export type Draft = {
   sharedDb: boolean
   noRedis: boolean
   withScheduler: boolean
+  /** per-database choices over the lanes.env defaults */
+  dbPlan: Record<string, DbSetting>
+  /** the GitHub issue this lane is for, when it was started from one */
+  issue?: IssueLink
 }
-export const BLANK_DRAFT: Draft = { task: "", branch: "", mode: "full", repos: ["semoss"], from: "origin/dev", fetch: true, sharedDb: false, noRedis: false, withScheduler: false }
+export const BLANK_DRAFT: Draft = { task: "", branch: "", mode: "full", repos: ["semoss"], from: "origin/dev", fetch: true, sharedDb: false, noRedis: false, withScheduler: false, dbPlan: {} }
 
 const MODES = [
   { value: "full", title: "Full server", text: "Its own SEMOSS on its own port, with its own files and database." },
@@ -69,6 +75,7 @@ export function NewLaneForm({
   const [tried, setTried] = React.useState(false)
   const [sending, setSending] = React.useState(false)
   const [problem, setProblem] = React.useState<string | null>(null)
+  const [thenAgent, setThenAgent] = React.useState(true)
   const set = (change: Partial<Draft>) => onDraft({ ...draft, ...change })
 
   React.useEffect(() => {
@@ -83,6 +90,8 @@ export function NewLaneForm({
   }, [])
 
   const full = draft.mode === "full"
+  const dbPlan = useDbPlan(full && !draft.sharedDb, draft.dbPlan ?? {}, false)
+  const dbPlanBlocked = full && !draft.sharedDb && dbPlan !== null && dbPlan !== "none" && "errors" in dbPlan && dbPlan.errors.length > 0
   const repos: RepoKey[] = full ? REPO_KEYS.filter((key) => draft.repos.includes(key)) : ["web"]
   // the start point has to exist in every repo the lane builds or checks out
   const needed: RepoKey[] = !full ? ["web"] : repos.includes("web") ? ["semoss", "monolith", "web"] : ["semoss", "monolith"]
@@ -113,6 +122,7 @@ export function NewLaneForm({
     setTried(true)
     const firstBad = !draft.task || nameProblem ? "name" : branchProblem ? "branch" : fromProblem ? "from" : null
     if (firstBad) return document.getElementById(`${id}-${firstBad}`)?.focus()
+    if (dbPlanBlocked) return setProblem("Fix the database choices first.")
     setSending(true)
     const error = await sendCommand({
       action: "new",
@@ -123,28 +133,39 @@ export function NewLaneForm({
       from: draft.from,
       fetch: draft.fetch,
       sharedDb: draft.sharedDb,
+      dbPlan: full && !draft.sharedDb && dbPlan !== "none" && Object.keys(draft.dbPlan ?? {}).length ? draft.dbPlan : undefined,
       redis: !draft.noRedis,
       withScheduler: draft.withScheduler,
+      issue: draft.issue,
       start,
     })
     setSending(false)
     setProblem(error)
-    if (!error) onCreated()
+    if (!error) {
+      if (thenAgent && draft.issue) queueAgent(draft.task)
+      onCreated()
+    }
   }
 
   return (
     <form
       aria-labelledby={`${id}-title`}
-      className="rounded-3xl border bg-card p-4 text-card-foreground sm:p-6"
+      className="rounded-lg border bg-card p-4 text-card-foreground sm:p-6"
       onSubmit={(event) => {
         event.preventDefault()
         create(full)
       }}
     >
       <FieldGroup>
-        <h3 id={`${id}-title`} className="text-base font-semibold">
+        <h2 id={`${id}-title`} className="sr-only">
           New lane
-        </h3>
+        </h2>
+        {draft.issue && (
+          <p className="text-sm text-pretty">
+            For issue <span className="font-mono text-[13px]">{issueName(draft.issue)}</span>
+            {draft.issue.title && `: ${draft.issue.title}`}
+          </p>
+        )}
 
         <Field data-invalid={nameProblem ? true : undefined}>
           <FieldLabel htmlFor={`${id}-name`}>Name</FieldLabel>
@@ -172,7 +193,7 @@ export function NewLaneForm({
             {MODES.map((mode) => (
               <label
                 key={mode.value}
-                className="flex cursor-pointer items-start gap-3 rounded-2xl border border-foreground/45 p-3 has-checked:border-primary has-checked:bg-secondary has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-foreground"
+                className="flex cursor-pointer items-start gap-3 rounded-lg border border-foreground/30 p-3 has-checked:border-primary has-checked:bg-secondary has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-foreground"
               >
                 <input type="radio" name={`${id}-mode`} className="peer sr-only" checked={draft.mode === mode.value} onChange={() => set({ mode: mode.value })} />
                 <span
@@ -267,7 +288,7 @@ export function NewLaneForm({
               ) : (
                 <FieldDescription>
                   {refs === null
-                    ? "Reading the branch list…"
+                    ? "Reading the branch list..."
                     : refs === "failed"
                       ? "The branch list could not be read, so there are no suggestions. Type the branch, tag or commit."
                       : "A branch, tag or commit. Suggestions are the branches every repo of this lane has."}
@@ -291,11 +312,12 @@ export function NewLaneForm({
         </div>
 
         {full && (
-          <details className="text-sm">
-            <summary className="w-fit cursor-pointer rounded-md font-medium marker:text-muted-foreground">Advanced</summary>
+          <details className="text-sm" open={dbPlanBlocked || undefined}>
+            <summary className="w-fit cursor-pointer rounded-md font-medium marker:text-muted-foreground">Database, Redis and scheduler{dbPlanBlocked ? " (needs a fix)" : ""}</summary>
             <div className="mt-4 flex flex-col gap-4">
+              {!draft.sharedDb && dbPlan !== "none" && <DbPlanFields report={dbPlan} overrides={draft.dbPlan ?? {}} onChange={(next) => set({ dbPlan: next })} />}
               <Option checked={draft.sharedDb} onChange={(on) => set({ sharedDb: on })} title="Use the main server's database instead of a copy">
-                Quicker to create, but whatever this lane changes in the database, the main server gets too.
+                Every database shared with main. Risky: on startup the lane deletes security records for apps it has no files for, on main.
               </Option>
               <Option checked={draft.noRedis} onChange={(on) => set({ noRedis: on })} title="Run without its own Redis">
                 Only for work that does not need Redis.
@@ -320,12 +342,13 @@ export function NewLaneForm({
         )}
 
         <div className="flex flex-col gap-3">
+          {draft.issue && <AgentOption checked={thenAgent} onChange={setThenAgent} />}
           <div className="flex flex-wrap items-center gap-2">
-            <Button type="submit" size="lg" disabled={sending}>
+            <Button type="submit" size="lg" disabled={sending || dbPlanBlocked}>
               {full ? "Create and start" : "Create"}
             </Button>
             {full && (
-              <Button type="button" variant="outline" size="lg" disabled={sending} onClick={() => create(false)}>
+              <Button type="button" variant="outline" size="lg" disabled={sending || dbPlanBlocked} onClick={() => create(false)}>
                 Create only
               </Button>
             )}

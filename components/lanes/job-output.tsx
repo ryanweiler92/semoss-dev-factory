@@ -20,10 +20,15 @@ export function useLogText() {
   const atEnd = React.useRef(true)
 
   const add = React.useCallback((more: string) => {
-    const clean = more.replace(ANSI, "").replace(/\r/g, "")
+    // a carriage return redraws the current line (git progress), so only its last version is kept
+    const clean = more.replace(ANSI, "").replace(/\r\n/g, "\n")
     setText((old) => {
       if (old !== null && !clean) return old
-      const all = (old ?? "") + clean
+      const joined = (old ?? "") + clean
+      const cut = joined.lastIndexOf("\n") + 1
+      const tail = joined.slice(cut)
+      const redrawn = tail.split("\r").filter(Boolean).pop() ?? ""
+      const all = joined.slice(0, cut) + redrawn + (tail.endsWith("\r") ? "\r" : "")
       const lines = all.split("\n")
       // someone who has scrolled up to read keeps their place: far fewer lines are dropped above them
       const keep = atEnd.current ? KEEP_LINES : KEEP_LINES * 5
@@ -60,7 +65,7 @@ export function LogBox({
       tabIndex={0}
       aria-label={label}
       onScroll={onScroll}
-      className={cn("overflow-auto rounded-2xl bg-muted px-3 py-2.5 font-mono text-xs leading-5 break-words whitespace-pre-wrap", className)}
+      className={cn("overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-xs leading-5 break-words whitespace-pre-wrap", className)}
     >
       {text || <span className="text-foreground/70">{children}</span>}
     </pre>
@@ -92,8 +97,8 @@ export function JobPanel({ job, children }: { job: JobSummary; children?: React.
             <span className="font-medium">{job.title}</span>
             {running && (
               <>
-                {" · "}
-                <span className="font-mono text-[13px] tabular-nums">{timer(seconds)}</span>
+                {" "}
+                <span className="ml-1 font-mono text-[13px] text-muted-foreground tabular-nums">{timer(seconds)}</span>
               </>
             )}
             {job.status === "done" && ` finished${when}. It took ${took(seconds)}.`}
@@ -150,7 +155,7 @@ function JobLog({ job }: { job: JobSummary }) {
   return (
     <div className="flex flex-col gap-1.5">
       <LogBox ref={box} onScroll={onScroll} text={text} label={`Output of ${job.title}`} className="max-h-72">
-        {text === null ? "Reading the output…" : job.status === "running" ? "Waiting for the first line of output…" : "This command printed nothing."}
+        {text === null ? "Reading the output..." : job.status === "running" ? "Waiting for the first line of output..." : "This command printed nothing."}
       </LogBox>
       {unreadable && (
         <p role="status" className="text-sm">

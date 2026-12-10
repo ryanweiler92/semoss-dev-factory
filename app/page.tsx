@@ -1,12 +1,9 @@
 import type { Metadata } from "next"
 
-import { LanesApp } from "@/components/lanes/lanes-app"
+import { Board } from "@/components/lanes/board"
 
-export const metadata: Metadata = {
-  title: "SEMOSS Lanes",
-  description: "Create, start and watch the extra SEMOSS servers on this Mac.",
-}
+export const metadata: Metadata = { title: "Board" }
 
 export default function Page() {
-  return <LanesApp />
+  return <Board />
 }

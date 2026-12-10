@@ -29,6 +29,12 @@
     --color-ready-foreground: var(--ready-foreground);
     --color-busy: var(--busy);
     --color-busy-foreground: var(--busy-foreground);
+    --color-asphalt: var(--asphalt);
+    --color-asphalt-foreground: var(--asphalt-foreground);
+    --color-asphalt-muted: var(--asphalt-muted);
+    --color-asphalt-raised: var(--asphalt-raised);
+    --color-marking: var(--marking);
+    --color-centerline: var(--centerline);
     --color-accent-foreground: var(--accent-foreground);
     --color-accent: var(--accent);
     --color-muted-foreground: var(--muted-foreground);
@@ -53,7 +59,14 @@
 }
 
 :root {
-    --background: oklch(1 0 0);
+    /* the road: sidebar and port strip in both themes */
+    --asphalt: oklch(0.255 0.008 255);
+    --asphalt-raised: oklch(0.31 0.009 255);
+    --asphalt-foreground: oklch(0.96 0.004 95);
+    --asphalt-muted: oklch(0.74 0.012 255);
+    --marking: oklch(0.93 0.008 95);
+    --centerline: oklch(0.82 0.16 86);
+    --background: oklch(0.982 0.002 106);
     --foreground: oklch(0.145 0 0);
     --card: oklch(1 0 0);
     --card-foreground: oklch(0.145 0 0);
@@ -94,9 +107,15 @@
 }
 
 .dark {
-    --background: oklch(0.145 0 0);
+    --asphalt: oklch(0.205 0.008 255);
+    --asphalt-raised: oklch(0.26 0.009 255);
+    --asphalt-foreground: oklch(0.96 0.004 95);
+    --asphalt-muted: oklch(0.7 0.012 255);
+    --marking: oklch(0.86 0.008 95);
+    --centerline: oklch(0.8 0.15 86);
+    --background: oklch(0.155 0.004 255);
     --foreground: oklch(0.985 0 0);
-    --card: oklch(0.205 0 0);
+    --card: oklch(0.19 0.005 255);
     --card-foreground: oklch(0.985 0 0);
     --popover: oklch(0.205 0 0);
     --popover-foreground: oklch(0.985 0 0);
@@ -185,6 +204,23 @@
       animation: none;
     }
   }
+}
+
+/* The marking between two lanes of the port strip; it runs while the lane to its left is busy. */
+@utility lane-divider {
+  width: 2px;
+  background-image: repeating-linear-gradient(
+    180deg,
+    var(--lane-line-color, color-mix(in oklch, var(--marking) 55%, transparent)) 0 9px,
+    transparent 9px 16px
+  );
+}
+
+/* Two solid yellow lines: the main server is the other direction of traffic, never a lane's to use. */
+@utility center-line {
+  width: 6px;
+  border-left: 2px solid var(--centerline);
+  border-right: 2px solid var(--centerline);
 }
 
 @keyframes lane-run {

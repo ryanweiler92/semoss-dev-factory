@@ -4,6 +4,7 @@ import path from "node:path"
 
 import { CLI, DEMO, ENVS_DIR, INSTRUCTIONS_DIR, LANES_ROOT, kit } from "./config"
 import { keepInstructions } from "./instructions"
+import { pruneIssueLinks, readIssueLink } from "./issue-links"
 import { listJobs } from "./jobs"
 import {
   type ControllerState,
@@ -116,6 +117,7 @@ async function readLane(task: string, ps: string | null, job: JobSummary | null,
     servesMainWeb: Boolean(full && ownWeb && docBase && docBase !== ownWeb.path),
     job,
     instructions: null, // readState fills this in
+    issue: readIssueLink(task),
   }
 }
 
@@ -123,7 +125,7 @@ async function readLane(task: string, ps: string | null, job: JobSummary | null,
 const booked = globalThis as { lanesNextRead?: ReturnType<typeof setTimeout> }
 
 export async function readState(): Promise<ControllerState> {
-  const { found, branchFlag, constants } = kit()
+  const { found, branchFlag, prFlag, constants, configError } = kit()
   const jobs = listJobs() // newest first
   const latest = (match: (job: JobSummary) => boolean) => jobs.find(match) ?? null
   const templateJob = latest((job) => job.action === "setup-template-db")
@@ -150,12 +152,14 @@ export async function readState(): Promise<ControllerState> {
   }
 
   const exists = new Set(lanes.map((lane) => lane.task))
+  pruneIssueLinks(exists)
   const stillNews = (job: JobSummary) => job.status === "running" || (job.status !== "done" && Date.now() - Date.parse(job.endedAt ?? job.startedAt) < 15 * 60_000)
   const strayJobs = jobs.filter((job, index) => job.lane !== null && !exists.has(job.lane) && jobs.findIndex((other) => other.lane === job.lane) === index && stillNews(job))
 
   const problems: string[] = []
   if (!found) problems.push(`The lane tool was not found at ${CLI}. Set LANES_ROOT to your .lanes folder and restart this server.`)
-  else if (ps === null) problems.push("This server cannot read the list of running processes, so it cannot tell which lanes are running.")
+  else if (configError) problems.push(configError)
+  if (found && ps === null) problems.push("This server cannot read the list of running processes, so it cannot tell which lanes are running.")
 
   let runtimeBase: string | null = null
   try {
@@ -168,6 +172,7 @@ export async function readState(): Promise<ControllerState> {
     demo: DEMO,
     toolFound: found,
     branchFlag,
+    prFlag,
     problems,
     mainUp,
     slots: SLOTS.map((slot) => ({

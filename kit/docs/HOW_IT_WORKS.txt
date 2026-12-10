@@ -1,0 +1,94 @@
+SEMOSS PARALLEL LOCAL DEV LANES  (one-page brief; hand this to an agent that must rebuild or use the setup)
+
+GOAL
+Run 2-3 SEMOSS branches side by side on one machine, each with its own Tomcat, runtime home, Postgres DB, Redis and ports,
+without ever touching the primary checkouts (Semoss/, Monolith/) or the primary Tomcat on :9090. A "lane" = one task name.
+
+WORKSPACE LAYOUT (paths are placeholders; the original lives on macOS)
+  $WS/Semoss/                 primary Java lib checkout (IDE owns its target/classes; lanes NEVER build here)
+  $WS/Monolith/               primary WAR checkout (same rule)
+  $WS/apache-tomcat-11.0.24/  shared CATALINA_HOME; primary Tomcat runs from it on :9090/:8443
+  $WS/apache-tomcat-11.0.24/webapps/SemossWeb/   React/Vite monorepo (pnpm)
+  $WS/.lanes/bin/semoss-env       single-file Python 3 CLI, stdlib only (~1500 lines) - the whole tool
+  $WS/.lanes/bin/lane-tomcat.sh   bash start/stop/status for a lane Tomcat (CATALINA_BASE per lane)
+  $WS/.lanes/runtime-base/        "golden" closed runtime home (db/ project/ model/ RDF_Map.prop social.properties ...; empty room/)
+  $WS/.lanes/envs/<task>/         one dir per lane: env.json, src/, runtime/, tomcat/
+  $WS/.lanes/.lanes.lock          fcntl lock serializing slot allocation / swaps
+  Postgres template DB: semoss_template (a closed copy of the primary "postgres" DB, zero connections)
+
+PORT / SLOT MODEL (slot N = 1..3; slot 0 is the primary, never managed by this tool)
+  HTTP 9090+100N | HTTPS 8443+100N | JDWP 8000+100N | Tomcat shutdown 8006+100N | Redis 6379+N
+  Python/H2 PortAllocator range: LOW_PORT=16000+200N .. HIGH_PORT=16199+200N
+  Slots are claimed under the global lock; a parked lane gives up its slot and may get a different one on next "up"
+  (rebind_runtime_slot rewrites the runtime config to the new ports).
+
+HOW "semoss-env new <task>" WORKS
+  1. Validate task name (^[a-z0-9][a-z0-9_-]{0,31}$, reserved names rejected). Preflight git refs, branch lane/<task>, free slot.
+  2. Under the lock, create git worktrees in envs/<task>/src/:
+       repos named in --repos (semoss,monolith,web) get a new branch lane/<task> (git worktree add --no-track -b, from --from-ref, default origin/dev);
+       omitted backend repos get a DETACHED worktree at the same ref, so builds never run in the primary checkouts;
+       --semoss/--monolith/--web <path> attach an existing worktree (primary checkouts are refused).
+     Write env.json (mode full|ui-only, slot, dbMode, postgresDb, redis, withScheduler, repos, deployedBuild). On any failure, unwind worktrees.
+  3. Outside the lock (so other lanes aren't blocked): clone_runtime = copy runtime-base -> envs/<task>/runtime with an
+     APFS copy-on-write clone (cp -cR; ~60s), skip room/ unless --with-rooms and project node_modules unless --with-node-modules, then rewrite every absolute path to the primary
+     Semoss dir inside *.smss/json/properties/prop/xml (ripgrep -l then in-place replace).
+  4. DB: --db isolated (default) = createdb -T semoss_template semoss_<task>  (~71s; fallback: pg_dump|psql into temp DB then rename).
+     --db shared = lane uses primary "postgres" DB read/write (warned). Only lane-owned DBs are ever dropped (PROTECTED_DBS guard).
+  5. render_initial_runtime_config rewrites, from runtime-base:
+       RDF_Map.prop: BaseFolder paths -> lane runtime, NODE_ENV_DIR stays at shared primary js/node_env, base URL -> lane port,
+         REDIS_ENABLED/REDIS_PORT -> lane redis, prepend LOW_PORT/HIGH_PORT and SCHEDULER_FORCE_DISABLE true (unless --with-scheduler);
+       social.properties: SemossWeb/Monolith URLs -> http://<task>.localhost:<http>, SSO redirect host:8443 -> lane https port;
+       db/*.smss: only descriptors whose JDBC URL is exactly localhost:5432/postgres get repointed to semoss_<task>;
+         Collaboration.smss and AuditLogs.smss pools capped to 2..12 connections;
+       runtime/py and runtime/js are symlinks into the lane's Semoss worktree.
+  6. Tomcat base envs/<task>/tomcat/: copy primary conf/ (except Catalina/), generate server.xml by token-replacing ports
+     (9090,8443,8006; autoDeploy=false; strip the hardcoded /Monolith <Context>), then write conf/Catalina/localhost/Monolith.xml
+     (docBase=tomcat/releases/current, sessionCookieName=monolith_<task>, Parameters RDF-MAP, file-upload, log4jConfiguration pointing at the lane runtime)
+     and SemossWeb.xml (docBase = lane SemossWeb dist or the primary one). Releases live OUTSIDE webapps/.
+  7. Unless --no-build, do the first build (see reload). --fetch does "git fetch origin" first. --no-build defers build to first "up".
+
+BUILD / RELOAD ("semoss-env reload <task>")
+  - Build happens fully outside live paths while the lane keeps running. Maven flags: -DskipTests -Dmaven.test.skip=true
+    -Denforcer.skip=true -Dlicense.skip=true -Djacoco.skip=true -Dci.version=0.0.1-<task>-SNAPSHOT.
+  - Fast path (single-repo, in-place edits): offline clean compile of Semoss+Monolith, then copy target/classes into
+    tomcat/staged-classes/{semoss,monolith}, mounted by Monolith.xml as <PreResources> over /WEB-INF/classes.
+  - Full path: mvn clean install (Semoss) + clean package (Monolith) -> copy assembled WAR dir to tomcat/releases/next,
+    patch web.xml cookie name. Chosen automatically on: --full, first build, HEAD moved, pom.xml diff, WebContent diff,
+    deleted/renamed/nested class (class inventory diff), uncommitted deletes/renames, or changes in both repos.
+  - Swap under the lock: stop lane Tomcat, rename releases/current -> prev, next -> current, rewrite Monolith.xml, start Redis, start Tomcat,
+    wait for /Monolith/health/ready (and https probe). ANY failure: stop, restore prev, restart, report. Change fingerprints are stored in env.json.
+  - After success, write /Monolith/env-stamp.json (commit SHAs, dirty flag, build time, WAR/overlay hash) for provenance.
+
+OTHER COMMANDS
+  up <task>    resume a parked lane (re-pick slot if taken, start per-lane redis-server on 6379+N, lane-tomcat.sh start)
+  down <task>  stop Tomcat + Redis; keep worktrees, runtime, DB (0 RAM)
+  status       lanes, slots, ports, DBs, branches, per-JVM memory footprint
+  ui <task> --package client|collaboration|playground --backend <task|0>
+               run Vite from the lane's SemossWeb worktree, proxying to a verified running backend (0 = primary :9090); picks a free Vite port
+  reset-data   re-clone runtime from runtime-base and DB from semoss_template
+  rm <task>    teardown; refuses dirty managed worktrees without --force; drops only lane-owned DBs
+  modes: full (Java+Tomcat) or ui-only (just a SemossWeb worktree, ~0.5 GB, no extra JVM)
+
+lane-tomcat.sh (the safety fence)
+  Requires TOMCAT_BASE, TOMCAT_HTTP_PORT (+ optional HTTPS, SHUTDOWN, DEBUG_ADDRESS, JAVA_HOME). Hard-refuses CATALINA_BASE == CATALINA_HOME,
+  port 9090 and 8443. Starts a detached JVM with -Dcatalina.base=<lane> plus JDWP, finds its PID by matching that exact -Dcatalina.base arg,
+  uses a lock dir + pidfile in tomcat/temp, and polls /Monolith/health/ready. JVM opts: -Xms512m -Xmx2g -XX:+UseG1GC
+  -XX:G1PeriodicGCInterval=60000. Runtime is Java 25 (Zulu); Java 21 breaks chats on v69 project reactors. Each lane costs ~0.8 GB RSS.
+
+DESIGN RULES TO KEEP IF YOU REBUILD IT
+  - Never run Maven or write anything in the primary Semoss/Monolith dirs or primary Tomcat; never touch ~/shortcuts start/stop scripts for :9090.
+  - All shared state (slots) mutated only under one fcntl lock; slow work (copy, DB clone, Maven) done outside it.
+  - Build off to the side, swap atomically, auto-rollback on failed readiness.
+  - Ownership flags in env.json (dbOwned, managed worktrees) gate every destructive action.
+  - Side lanes: scheduler off by default, per-lane session cookie, per-lane Redis, per-lane Python/H2 port ranges.
+  - Branch names: use type prefix (feat-/fix-/chore-) before pushing; lane/<task> is local only. Branch from origin/dev with --no-track.
+
+PORTING TO A LINUX VM (what to change)
+  - APFS clone "cp -cR" -> "cp -a --reflink=auto" (btrfs/xfs) or plain "cp -a".
+  - lane-tomcat.sh uses macOS /usr/bin/perl detach, /bin/ps -axww, /usr/bin/curl; replace with setsid/nohup + /proc or ps -eo.
+  - Hardcoded paths (WORKSPACE, MVN_BIN, PG_BIN, REDIS_BIN, RG_BIN, TOMCAT_JAVA_HOME) are constants at the top of semoss-env; make them env-driven.
+  - Postgres.app -> system Postgres 17 (psql/createdb/pg_dump on PATH, local trust or PGPASSWORD for user postgres).
+  - Needs: git, Java 25 + Maven 3.8+, Python 3.10+, Redis, ripgrep (optional), Postgres, Node 26 + pnpm 12.18 for UI lanes.
+  - The Microsoft SSO https host / redirect URIs are registered per slot; skip or re-register for a new host.
+  - Build the golden runtime-base once from a working primary Semoss runtime home (copy the dirs listed in layout; leave room/ empty; stop Tomcat first),
+    and create semoss_template by pg_dump of the primary DB into a fresh DB renamed to semoss_template.

@@ -1,7 +1,8 @@
 import { kit } from "@/lib/lanes/config"
 import { guard } from "@/lib/lanes/guard"
 import { startJob } from "@/lib/lanes/jobs"
-import { planJob, taskError } from "@/lib/lanes/logic"
+import { writeIssueLink } from "@/lib/lanes/issue-links"
+import { issueLinkOf, planJob, taskError } from "@/lib/lanes/logic"
 import { listTasks } from "@/lib/lanes/state"
 
 const refuse = (error: string, status: number) => Response.json({ error }, { status })
@@ -11,9 +12,10 @@ export async function POST(request: Request) {
   const blocked = guard(request)
   if (blocked) return blocked
 
-  const { found, branchFlag } = kit()
+  const { found, branchFlag, dbPlanFlag, prFlag } = kit()
   if (!found) return refuse("The lane tool was not found.", 500)
-  const plan = planJob(await request.json().catch(() => null), { branchFlag })
+  const input = await request.json().catch(() => null)
+  const plan = planJob(input, { branchFlag, dbPlanFlag, prFlag })
   if ("error" in plan) return refuse(plan.error, 400)
 
   if (plan.lane) {
@@ -25,5 +27,7 @@ export async function POST(request: Request) {
   }
 
   const job = startJob(plan)
+  // a lane made from an issue remembers it; any other new lane clears what an old lane of that name left
+  if (plan.action === "new" && plan.lane && !("error" in job)) writeIssueLink(plan.lane, issueLinkOf((input as { issue?: unknown } | null)?.issue))
   return "error" in job ? refuse(job.error, 409) : Response.json(job)
 }
