@@ -6,6 +6,7 @@ import * as React from "react"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { type Block, type Inline, markdown } from "@/lib/lanes/markdown"
 import { cn } from "@/lib/utils"
 
 export async function readJson<T>(url: string): Promise<T> {
@@ -115,10 +116,101 @@ export function PromptButton({ build, children, title, variant = "outline" }: { 
   )
 }
 
-/** Text written on GitHub, shown as it was written (no markdown rendering). */
+function Inlines({ items }: { items: Inline[] }) {
+  return items.map((part, index) => {
+    switch (part.kind) {
+      case "text":
+        return <React.Fragment key={index}>{part.text}</React.Fragment>
+      case "code":
+        return (
+          <code key={index} className="rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]">
+            {part.text}
+          </code>
+        )
+      case "bold":
+        return (
+          <strong key={index}>
+            <Inlines items={part.items} />
+          </strong>
+        )
+      case "italic":
+        return (
+          <em key={index}>
+            <Inlines items={part.items} />
+          </em>
+        )
+      case "link":
+        return (
+          <a key={index} href={part.href} target="_blank" rel="noreferrer noopener" className="underline underline-offset-2">
+            <Inlines items={part.items} />
+          </a>
+        )
+    }
+  })
+}
+
+function Blocks({ blocks }: { blocks: Block[] }) {
+  return blocks.map((block, index) => {
+    switch (block.kind) {
+      case "heading":
+        return (
+          <p key={index} className={cn("mt-2 font-semibold first:mt-0", block.level <= 2 ? "text-base" : "text-sm")}>
+            <Inlines items={block.items} />
+          </p>
+        )
+      case "paragraph":
+        return (
+          <p key={index} className="text-pretty whitespace-pre-line">
+            <Inlines items={block.items} />
+          </p>
+        )
+      case "code":
+        return (
+          <pre key={index} className="overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-xs leading-5">
+            {block.text}
+          </pre>
+        )
+      case "quote":
+        return (
+          <div key={index} className="flex flex-col gap-2 border-l-2 pl-3 text-muted-foreground">
+            <Blocks blocks={block.blocks} />
+          </div>
+        )
+      case "rule":
+        return <hr key={index} className="my-1" />
+      case "list": {
+        const List = block.ordered ? "ol" : "ul"
+        return (
+          <List key={index} className={cn("flex flex-col gap-1 pl-5", block.ordered ? "list-decimal" : "list-disc")}>
+            {block.items.map((item, at) => (
+              <li key={at} className={cn("text-pretty", item.checked !== null && "list-none")}>
+                {item.checked !== null && (
+                  <span
+                    role="img"
+                    aria-label={item.checked ? "done" : "not done"}
+                    className={cn("mr-2 -ml-5 inline-flex size-3.5 translate-y-0.5 items-center justify-center rounded-[3px] border", item.checked ? "border-foreground bg-foreground text-background" : "border-foreground/50")}
+                  >
+                    {item.checked && <CheckIcon aria-hidden className="size-3" strokeWidth={3} />}
+                  </span>
+                )}
+                <Inlines items={item.items} />
+              </li>
+            ))}
+          </List>
+        )
+      }
+    }
+  })
+}
+
+/** Text written on GitHub, drawn from its markdown. Nothing in it can run: links are plain http(s) anchors, HTML stays text. */
 export function GithubText({ text, className }: { text: string; className?: string }) {
-  // mono: it is markdown source, and backticks need a face that draws them
-  return <div className={cn("font-mono text-[13px] leading-6 break-words whitespace-pre-wrap", className)}>{text.trim() || "No description."}</div>
+  const blocks = React.useMemo(() => markdown(text), [text])
+  return (
+    <div className={cn("flex flex-col gap-3 text-sm leading-6 break-words", className)}>
+      {blocks.length ? <Blocks blocks={blocks} /> : <p className="text-muted-foreground">No description.</p>}
+    </div>
+  )
 }
 
 export function Label({ children, tone }: { children: React.ReactNode; tone?: "busy" | "ready" | "problem" }) {

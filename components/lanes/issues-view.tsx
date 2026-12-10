@@ -1,14 +1,14 @@
 "use client"
 
 // Open issues of the three repos: a list on the left, the picked issue on the right, and a way to make a lane for it.
-import { ExternalLinkIcon, PlusIcon } from "lucide-react"
-import Link from "next/link"
+import { ExternalLinkIcon } from "lucide-react"
 import { useRouter, useSearchParams } from "next/navigation"
 import * as React from "react"
 
 import { ago, useNow } from "@/components/lanes/bits"
 import { GithubText, Label, SearchBox, Segmented, useJson } from "@/components/lanes/filters"
 import { PageHeader } from "@/components/lanes/lane-parts"
+import { WorkOnIssue } from "@/components/lanes/work-on-issue"
 import { useLaneState } from "@/components/lanes/provider"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -69,13 +69,9 @@ export function PasteLink({ onIssue, onPull }: { onIssue: (key: string) => void;
 }
 
 function IssueDetail({ issueKey }: { issueKey: string }) {
-  const state = useLaneState()
-  const router = useRouter()
   const now = useNow()
   const ref = refFromKey(issueKey)
   const { data: issue, error, loading } = useJson<Issue>(ref ? `/api/issues/${ref.repo}/${ref.number}` : null)
-  const lane = ref && state.lanes.find((other) => other.issue?.repo === ref.repo && other.issue.number === ref.number)
-  const canCreate = state.toolFound && Boolean(state.setup.runtimeBase)
 
   if (!ref) return <p className="text-sm text-muted-foreground">That is not an issue of these repos.</p>
   if (loading) return <p role="status" className="text-sm text-muted-foreground">Reading {issueName(ref)} from GitHub...</p>
@@ -102,17 +98,8 @@ function IssueDetail({ issueKey }: { issueKey: string }) {
           </div>
         )}
       </div>
+      <WorkOnIssue issue={issue} />
       <div className="flex flex-wrap items-center gap-2">
-        {lane ? (
-          <Button nativeButton={false} render={<Link href={`/lanes/${lane.task}?tab=agent`} />}>
-            Open lane {lane.task}
-          </Button>
-        ) : (
-          <Button disabled={!canCreate} onClick={() => router.push(`/new?issue=${issueKey}`)}>
-            <PlusIcon data-icon="inline-start" />
-            Make a lane for it
-          </Button>
-        )}
         <Button variant="outline" nativeButton={false} render={<a href={issue.url} target="_blank" rel="noreferrer" />}>
           Open on GitHub
           <ExternalLinkIcon data-icon="inline-end" />
@@ -151,7 +138,7 @@ export function IssuesView() {
   const { data, error, loading } = useJson<{ issues: IssueSummary[]; errors: string[] }>(`/api/issues?${query}`)
 
   const pick = (key: string) => router.replace(`/issues?open=${key}`, { scroll: false })
-  const laneFor = (issue: IssueSummary) => state.lanes.find((lane) => lane.issue?.repo === issue.repo && lane.issue.number === issue.number)
+  const laneFor = (issue: IssueSummary) => state.lanes.find((lane) => lane.issue?.repo === issue.repo && lane.issue.number === issue.number && !lane.issue.pr)
 
   return (
     <div className="flex flex-col gap-6">

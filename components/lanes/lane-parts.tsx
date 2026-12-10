@@ -5,7 +5,7 @@ import { ExternalLinkIcon } from "lucide-react"
 import * as React from "react"
 
 import { CopyButton } from "@/components/lanes/bits"
-import { type IssueLink, type Lane, MAIN_PORT, type RepoInfo, issueName, issueUrl, slotPorts } from "@/lib/lanes/logic"
+import { type IssueLink, type Lane, MAIN_PORT, type RepoInfo, issueName, linkUrl, slotPorts } from "@/lib/lanes/logic"
 import { cn } from "@/lib/utils"
 
 export const VERBS: Record<string, string> = {
@@ -118,13 +118,15 @@ export function RepoRow({ repo }: { repo: RepoInfo }) {
 export function IssueLine({ issue, className }: { issue: IssueLink; className?: string }) {
   return (
     <a
-      href={issueUrl(issue)}
+      href={linkUrl(issue)}
       target="_blank"
       rel="noreferrer"
       title={`${issueName(issue)}: ${issue.title}`}
       className={cn("group/issue inline-flex min-w-0 items-baseline gap-2 text-sm", className)}
     >
-      <span className="shrink-0 font-mono text-[13px] text-muted-foreground">#{issue.number}</span>
+      <span className="shrink-0 font-mono text-[13px] text-muted-foreground">
+        {issue.pr ? "PR " : ""}#{issue.number}
+      </span>
       <span className="truncate underline decoration-foreground/25 group-hover/issue:decoration-foreground">{issue.title || issueName(issue)}</span>
       <ExternalLinkIcon aria-hidden className="size-3.5 shrink-0 self-center text-muted-foreground" />
     </a>

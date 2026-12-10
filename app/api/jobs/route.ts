@@ -12,10 +12,10 @@ export async function POST(request: Request) {
   const blocked = guard(request)
   if (blocked) return blocked
 
-  const { found, branchFlag, dbPlanFlag } = kit()
+  const { found, branchFlag, dbPlanFlag, prFlag } = kit()
   if (!found) return refuse("The lane tool was not found.", 500)
   const input = await request.json().catch(() => null)
-  const plan = planJob(input, { branchFlag, dbPlanFlag })
+  const plan = planJob(input, { branchFlag, dbPlanFlag, prFlag })
   if ("error" in plan) return refuse(plan.error, 400)
 
   if (plan.lane) {

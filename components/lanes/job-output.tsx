@@ -20,10 +20,15 @@ export function useLogText() {
   const atEnd = React.useRef(true)
 
   const add = React.useCallback((more: string) => {
-    const clean = more.replace(ANSI, "").replace(/\r/g, "")
+    // a carriage return redraws the current line (git progress), so only its last version is kept
+    const clean = more.replace(ANSI, "").replace(/\r\n/g, "\n")
     setText((old) => {
       if (old !== null && !clean) return old
-      const all = (old ?? "") + clean
+      const joined = (old ?? "") + clean
+      const cut = joined.lastIndexOf("\n") + 1
+      const tail = joined.slice(cut)
+      const redrawn = tail.split("\r").filter(Boolean).pop() ?? ""
+      const all = joined.slice(0, cut) + redrawn + (tail.endsWith("\r") ? "\r" : "")
       const lines = all.split("\n")
       // someone who has scrolled up to read keeps their place: far fewer lines are dropped above them
       const keep = atEnd.current ? KEEP_LINES : KEEP_LINES * 5

@@ -2,15 +2,15 @@
 import fs from "node:fs"
 import path from "node:path"
 
-import { ENVS_DIR } from "./config"
 import { CHUNK, readChunk } from "./jobs"
-import { type LogFile, type LogPart, TASK_RE, logStart, pickLogs } from "./logic"
+import { logTarget } from "./log-dirs"
+import { type LogFile, type LogPart, logStart, pickLogs } from "./logic"
 
 const TAIL = 256 * 1024 // how much of a log is shown when it is opened
 
 /** The lane's current logs: its Tomcat's, then its Redis's. Links are left out, so nothing outside these folders is ever read. */
-function listLogs(dir: string): LogFile[] {
-  return [path.join(dir, "tomcat/logs"), path.join(dir, "runtime/redis")].flatMap((folder) => {
+function listLogs(dir: string, folders: string[]): LogFile[] {
+  return folders.map((folder) => path.join(dir, folder)).flatMap((folder) => {
     let entries: fs.Dirent[] = []
     try {
       entries = fs.readdirSync(folder, { withFileTypes: true })
@@ -21,9 +21,9 @@ function listLogs(dir: string): LogFile[] {
 
 /** One read of a lane's logs, or null when there is no such lane. `wanted` is a name from an earlier read's list, never a path. */
 export function readLog(task: string, wanted: string | null, from: number | null): LogPart | null {
-  const dir = path.join(ENVS_DIR, task)
-  if (!TASK_RE.test(task) || !fs.existsSync(path.join(dir, "env.json"))) return null
-  const files = listLogs(dir)
+  const target = logTarget(task)
+  if (!target) return null
+  const files = listLogs(target.dir, target.folders)
   const asked = files.find((file) => file.name === wanted)
   const log = asked ?? files[0]
   if (!log) return { files, file: null, text: "", next: 0, skipped: false }

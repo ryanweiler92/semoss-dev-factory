@@ -3,6 +3,7 @@
 import { CheckIcon, TriangleAlertIcon } from "lucide-react"
 import * as React from "react"
 
+import { AgentOption, queueAgent } from "@/components/lanes/auto-start"
 import { sendCommand } from "@/components/lanes/bits"
 import { DbPlanFields, useDbPlan } from "@/components/lanes/db-plan-fields"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -74,6 +75,7 @@ export function NewLaneForm({
   const [tried, setTried] = React.useState(false)
   const [sending, setSending] = React.useState(false)
   const [problem, setProblem] = React.useState<string | null>(null)
+  const [thenAgent, setThenAgent] = React.useState(true)
   const set = (change: Partial<Draft>) => onDraft({ ...draft, ...change })
 
   React.useEffect(() => {
@@ -139,7 +141,10 @@ export function NewLaneForm({
     })
     setSending(false)
     setProblem(error)
-    if (!error) onCreated()
+    if (!error) {
+      if (thenAgent && draft.issue) queueAgent(draft.task)
+      onCreated()
+    }
   }
 
   return (
@@ -306,14 +311,11 @@ export function NewLaneForm({
           )}
         </div>
 
-        {full && !draft.sharedDb && dbPlan !== "none" && (
-          <DbPlanFields report={dbPlan} overrides={draft.dbPlan ?? {}} onChange={(next) => set({ dbPlan: next })} />
-        )}
-
         {full && (
-          <details className="text-sm">
-            <summary className="w-fit cursor-pointer rounded-md font-medium marker:text-muted-foreground">Advanced</summary>
+          <details className="text-sm" open={dbPlanBlocked || undefined}>
+            <summary className="w-fit cursor-pointer rounded-md font-medium marker:text-muted-foreground">Database, Redis and scheduler{dbPlanBlocked ? " (needs a fix)" : ""}</summary>
             <div className="mt-4 flex flex-col gap-4">
+              {!draft.sharedDb && dbPlan !== "none" && <DbPlanFields report={dbPlan} overrides={draft.dbPlan ?? {}} onChange={(next) => set({ dbPlan: next })} />}
               <Option checked={draft.sharedDb} onChange={(on) => set({ sharedDb: on })} title="Use the main server's database instead of a copy">
                 Every database shared with main. Risky: on startup the lane deletes security records for apps it has no files for, on main.
               </Option>
@@ -340,6 +342,7 @@ export function NewLaneForm({
         )}
 
         <div className="flex flex-col gap-3">
+          {draft.issue && <AgentOption checked={thenAgent} onChange={setThenAgent} />}
           <div className="flex flex-wrap items-center gap-2">
             <Button type="submit" size="lg" disabled={sending || dbPlanBlocked}>
               {full ? "Create and start" : "Create"}

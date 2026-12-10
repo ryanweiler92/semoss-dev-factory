@@ -6,6 +6,7 @@ import Link from "next/link"
 import { usePathname } from "next/navigation"
 import * as React from "react"
 
+import { AutoStart } from "@/components/lanes/auto-start"
 import { LaneLine } from "@/components/lanes/bits"
 import { laneStatus } from "@/components/lanes/lane-parts"
 import { useLanes } from "@/components/lanes/provider"
@@ -192,6 +193,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {news}
         </p>
         {state && <Notices state={state} lost={lost} />}
+        <AutoStart />
         <main className="flex-1 px-4 py-6 sm:px-8 sm:py-8">
           {state ? (
             children

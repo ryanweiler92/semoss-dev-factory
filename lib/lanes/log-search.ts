@@ -3,28 +3,24 @@
 import fs from "node:fs"
 import path from "node:path"
 
-import { ENVS_DIR } from "./config"
 import { type Level, continues, lineHead } from "./log-entries"
-import { TASK_RE, pickLogs } from "./logic"
+import { logTarget } from "./log-dirs"
+import { pickLogs } from "./logic"
 
 export type LogFileInfo = { name: string; size: number; modified: string; current: boolean }
 export type Hit = { file: string; line: number | null; offset: number; time: number | null; level: Level | null; text: string; cut: boolean }
 export type FileResult = { file: string; total: number; hits: Hit[]; size: number; partial: boolean }
 export type SearchOptions = { matcher: RegExp | null; levels: Level[] | null; since: number | null; file: string; older: boolean; limit: number }
 
-const FOLDERS = ["tomcat/logs", "runtime/redis"]
 const SCAN_LIMIT = 96 * 1024 * 1024 // a bigger file is searched in its last part only
 const ENTRY_LINES = 120
 const LINE_CHARS = 4000
 
-function laneDir(task: string): string | null {
-  const dir = path.join(ENVS_DIR, task)
-  return TASK_RE.test(task) && fs.existsSync(path.join(dir, "env.json")) ? dir : null
-}
+type Target = { dir: string; folders: string[] }
 
 /** Every log file of the lane: the newest of each kind under its short name, older days under their own file name. */
-function listAll(dir: string): (LogFileInfo & { path: string })[] {
-  return FOLDERS.flatMap((folder) => {
+function listAll({ dir, folders }: Target): (LogFileInfo & { path: string })[] {
+  return folders.flatMap((folder) => {
     const full = path.join(dir, folder)
     let names: string[] = []
     try {
@@ -46,7 +42,7 @@ function listAll(dir: string): (LogFileInfo & { path: string })[] {
 }
 
 export function logFiles(task: string): LogFileInfo[] | null {
-  const dir = laneDir(task)
+  const dir = logTarget(task)
   return dir ? listAll(dir).map(({ name, size, modified, current }) => ({ name, size, modified, current })) : null
 }
 
@@ -126,7 +122,7 @@ async function searchFile(file: { name: string; path: string; size: number }, op
 
 /** Search one lane; null when there is no such lane. */
 export async function searchLogs(task: string, options: SearchOptions): Promise<{ files: LogFileInfo[]; results: FileResult[] } | null> {
-  const dir = laneDir(task)
+  const dir = logTarget(task)
   if (!dir) return null
   const all = listAll(dir)
   const chosen = all.filter((file) => (options.file === "all" ? file.current || options.older : file.name === options.file))
@@ -136,7 +132,7 @@ export async function searchLogs(task: string, options: SearchOptions): Promise<
 
 /** Whole lines of one file around byte `offset`: some before it, more after it. */
 export async function readAround(task: string, name: string, offset: number): Promise<{ file: string; lines: { text: string; offset: number }[]; size: number } | null> {
-  const dir = laneDir(task)
+  const dir = logTarget(task)
   const file = dir ? listAll(dir).find((other) => other.name === name) : null
   if (!file || !Number.isFinite(offset)) return null
   const from = Math.max(0, Math.min(offset, file.size) - 24 * 1024)
