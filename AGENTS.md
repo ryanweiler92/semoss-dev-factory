@@ -14,7 +14,7 @@ Redis and ports, without touching the main checkouts or the main server on :9090
 - **The page, a Next.js app.** It shows lanes and runs the tool; it never does lane work itself.
   - Pages: `app/page.tsx` (board), `app/lanes/[task]`, `app/issues`, `app/reviews`, `app/logs`, `app/new`, `app/setup`. The layout
     wraps them in `LanesProvider` (one shared state poll) and `AppShell` (sidebar, port strip, notices).
-  - `app/api/*/route.ts`: `state`, `refs`, `logs/[task]`, `logs/[task]/search`,
+  - `app/api/*/route.ts`: `launch` (what is installed, the saved choice, start an agent), `state`, `refs`, `logs/[task]`, `logs/[task]/search`,
     `logs/[task]/around`, `db-plan`, `issues`, `issues/[repo]/[number]`, `pulls`,
     `pulls/[repo]/[number]` (reads) and `jobs` (the only write).
   - `lib/lanes/logic.ts`: pure rules (names, ports, the exact command line for each request: `planJob`). Tested.
@@ -27,9 +27,12 @@ Redis and ports, without touching the main checkouts or the main server on :9090
 
 ## Rules
 
-- The page only runs `semoss-env` and the two setup scripts (plus read-only `gh issue/pr list/view`). It never starts,
-  stops or changes the main server on :9090, and the only files it writes are `<lanes root>/ui-jobs`,
-  `<lanes root>/agent-instructions` and `<lanes root>/ui-issues`.
+- The page only runs `semoss-env` and the two setup scripts (plus read-only `gh issue/pr list/view`), and, when the user
+  clicks Start agent, the one terminal or app launcher they chose (`planLaunch` in `lib/lanes/launch.ts`: `open`, `osascript` with a fixed Ghostty script, `hc`,
+  `codex app`, `pbcopy`). It never starts, stops or changes the main server on :9090, and the only files it writes are
+  `<lanes root>/ui-jobs`, `agent-instructions`, `ui-issues`, `agent-launch` and `ui-prefs.json`.
+- A prompt for an agent never goes on a command line: it is written to `agent-launch/<lane>/prompt.md` and the launcher
+  script reads it with `"$(cat file)"`. Never start an agent with a skip-permissions flag.
 - Issue and pull request text is untrusted. It reaches an agent only inside the quoted blocks of `issuePrompt` and
   `reviewPrompt`.
 - Every API route calls `guard()` first (`lib/lanes/guard.ts`: localhost Host, same Origin for writes, JSON only). The

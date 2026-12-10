@@ -5,6 +5,7 @@ import * as React from "react"
 
 import { CopyButton, ago, sendCommand, useNow } from "@/components/lanes/bits"
 import { JobPanel } from "@/components/lanes/job-output"
+import { LauncherSetup } from "@/components/lanes/launch"
 import { PageHeader } from "@/components/lanes/lane-parts"
 import { useLaneState, useLanes } from "@/components/lanes/provider"
 import { Button } from "@/components/ui/button"
@@ -76,7 +77,7 @@ export function SetupView() {
   const mainUp = state.mainUp && `The main server is running on port ${MAIN_PORT}. Stop it first, so the copy is not taken while it writes.`
   return (
     <div className="flex max-w-4xl flex-col gap-6">
-      <PageHeader title="Setup">Every new lane and every data reset starts from these two copies of the main server.</PageHeader>
+      <PageHeader title="Setup">Every new lane starts from two copies of the main server. This is also where you choose how agents start.</PageHeader>
       <SetupRow
         title="Runtime base"
         action="setup-runtime-base"
@@ -96,6 +97,7 @@ export function SetupView() {
             ? "Made. New lanes copy their databases from it. Rebuild it when new lanes should start from the main database as it is now."
             : "Not made yet. Lanes work without it, but each new lane then copies the main database the slow way."}
       </SetupRow>
+      <LauncherSetup />
       <section className="flex flex-col gap-2 rounded-lg border bg-card p-4 text-sm">
         <h2 className="text-base font-semibold">Where things are</h2>
         <dl className="grid grid-cols-[7rem_minmax(0,1fr)] gap-x-4 gap-y-2">

@@ -135,11 +135,13 @@ const commands = {
     const full = value("--mode", "full") === "full"
     const from = value("--from", "origin/dev")
     const asked = value("--repos", "").split(",").filter(Boolean)
+    const pr = value("--pr", "")
     const branch = value("--branch", `lane/${task}`)
     const isolated = full && value("--db", "isolated") === "isolated"
     if (has("--fetch")) await say("Fetching origin in Semoss...", 1200)
     if (!readState().refs.includes(from)) die(`Git ref '${from}' not found in Monolith.`)
-    if (asked.length && readState().refs.includes(branch)) die(`Branch '${branch}' already exists in Semoss. Delete it or choose a different task or branch name.`)
+    if (pr && asked.length !== 1) die("--pr needs exactly one repo in --repos (the repo the pull request is in), e.g. --repos monolith --pr 123.")
+    if (asked.length && !pr && readState().refs.includes(branch)) die(`Branch '${branch}' already exists in Semoss. Delete it or choose a different task or branch name.`)
     const slot = full ? freeSlot() : null
     if (full && !slot) die("No free side slot available (1..3). Park a running lane with `semoss-env down <task>` first.")
 
@@ -147,7 +149,11 @@ const commands = {
     const git = {}
     for (const [key, name] of [["semoss", "Semoss"], ["monolith", "Monolith"], ["web", "SemossWeb"]]) {
       const worktree = path.join(dir, "src", name)
-      if (asked.includes(key)) {
+      if (asked.includes(key) && pr) {
+        await say(`Creating detached ${name} worktree at pull request #${pr} head (${worktree})...`)
+        repos[name] = { path: worktree, managed: true, branchCreated: null, pr: Number(pr) }
+        git[worktree] = { branch: "detached@c4ed3dc", dirty: false }
+      } else if (asked.includes(key)) {
         await say(`Creating ${name} worktree (${branch}) at ${worktree} from ${from}...`)
         repos[name] = { path: worktree, managed: true, branchCreated: branch }
         git[worktree] = { branch, dirty: false }
@@ -178,7 +184,7 @@ const commands = {
     writeMeta(meta)
     changeState((state) => {
       Object.assign(state.git, git)
-      if (asked.length) state.refs.push(branch)
+      if (asked.length && !pr) state.refs.push(branch)
     })
 
     if (!full) {

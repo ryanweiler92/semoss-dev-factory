@@ -1247,12 +1247,37 @@ def ensure_no_backend_worktree_collision(path: Path, label: str) -> None:
             die(f"{label} worktree '{rp}' is already attached to lane '{other}'. Use a separate worktree per backend lane.")
 
 
+def fetch_origin(name: str, base_repo: Path) -> None:
+    # Another fetch in the same repo (an IDE, another tool) can win a ref lock ("cannot lock ref ... but expected").
+    # Retry once; if it still reports errors, carry on with the refs already there (a missing start point is caught below).
+    for attempt in (1, 2):
+        if run(["git", "-C", str(base_repo), "fetch", "origin"], check=False).returncode == 0:
+            return
+        if attempt == 1:
+            print(f"git fetch origin reported errors in {name}; trying once more...")
+            time.sleep(3)
+    print(f"WARNING: git fetch origin did not fully succeed in {name}; continuing with the refs already there.")
+
+
 def cmd_new(args: argparse.Namespace) -> None:
     task = validate_task(args.task)
     requested = {r.strip().lower() for r in args.repos.split(",") if r.strip()} if args.repos else set()
     unknown = requested - {"semoss", "monolith", "web"}
     if unknown:
         die(f"Unknown repo(s) in --repos: {', '.join(sorted(unknown))}. Use semoss,monolith,web.")
+
+    pr_ref = None
+    if args.pr is not None:
+        if args.pr < 1:
+            die("--pr needs a pull request number.")
+        if len(requested) != 1:
+            die("--pr needs exactly one repo in --repos (the repo the pull request is in), e.g. --repos monolith --pr 123.")
+        if args.branch:
+            die("--pr checks out a detached head; it cannot be combined with --branch.")
+        pr_ref = f"refs/lane-pr/{args.pr}"
+
+    def ref_for(key: str) -> str:
+        return pr_ref if (pr_ref and key in requested) else args.from_ref
 
     # --branch names the lane branch (default lane/<task>)
     lane_branch = args.branch or f"lane/{task}"
@@ -1273,7 +1298,16 @@ def cmd_new(args: argparse.Namespace) -> None:
         for name, key, base_repo, ext, req_wt in repo_specs:
             if not ext and (key in requested or req_wt):
                 print(f"Fetching origin in {name}...")
-                run(["git", "-C", str(base_repo), "fetch", "origin"], check=True)
+                fetch_origin(name, base_repo)
+
+    if pr_ref:
+        name, key, base_repo, ext, req_wt = next(s for s in repo_specs if s[1] in requested)
+        if ext:
+            die("--pr cannot be combined with an attached worktree for the same repo.")
+        print(f"Fetching pull request #{args.pr} head in {name}...")
+        got = run(["git", "-C", str(base_repo), "fetch", "origin", f"+pull/{args.pr}/head:{pr_ref}"], check=False)
+        if got.returncode != 0:
+            die(f"Could not fetch pull/{args.pr}/head from origin in {name}. Check the number and that the PR is in this repo.")
 
     with global_lock():
         if env_dir(task).exists():
@@ -1290,10 +1324,10 @@ def cmd_new(args: argparse.Namespace) -> None:
                     assert_not_primary_repo(p, name)
                     ensure_no_backend_worktree_collision(p, name)
             elif key in requested or req_wt:
-                ref_ok = run(["git", "-C", str(base_repo), "rev-parse", "--verify", "--quiet", f"{args.from_ref}^{{commit}}"], check=False)
+                ref_ok = run(["git", "-C", str(base_repo), "rev-parse", "--verify", "--quiet", f"{ref_for(key)}^{{commit}}"], check=False)
                 if ref_ok.returncode != 0:
-                    die(f"Git ref '{args.from_ref}' not found in {name}.")
-                if key in requested:
+                    die(f"Git ref '{ref_for(key)}' not found in {name}.")
+                if key in requested and not pr_ref:
                     branch = lane_branch
                     exists_br = run(["git", "-C", str(base_repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False)
                     if exists_br.returncode == 0:
@@ -1318,6 +1352,12 @@ def cmd_new(args: argparse.Namespace) -> None:
             for name, key, base_repo, ext, req_wt in repo_specs:
                 if ext:
                     repos[name] = {"path": str(Path(ext).expanduser().resolve()), "managed": False, "branchCreated": None}
+                elif key in requested and pr_ref:
+                    wt = src_dir / name
+                    print(f"Creating detached {name} worktree at pull request #{args.pr} head ({wt})...")
+                    run(["git", "-C", str(base_repo), "worktree", "add", "--detach", str(wt), pr_ref], check=True)
+                    created_wts.append((base_repo, wt, None))
+                    repos[name] = {"path": str(wt), "managed": True, "branchCreated": None, "pr": args.pr}
                 elif key in requested:
                     wt = src_dir / name
                     branch = lane_branch
@@ -1722,7 +1762,38 @@ def footprint_mb(pid: int | None) -> str:
     return m.group(1) if m else "?"
 
 
-def cmd_status(_args: argparse.Namespace) -> None:
+def status_json() -> list[dict]:
+    # one row per lane, for agents and scripts (the table below is the same data for people)
+    rows = []
+    for task in all_tasks():
+        m = load_meta(task)
+        slot = m.get("slot")
+        ports = slot_ports(int(slot)) if slot else None
+        ui_only = m["mode"] == "ui-only"
+        pid = None if ui_only else tomcat_pid_for(env_dir(task) / "tomcat")
+        repos = {}
+        for name, r in m["repos"].items():
+            gi = git_info(Path(r["path"]))
+            repos[name] = {"path": r["path"], "managed": bool(r.get("managed")), "branch": gi["branch"], "dirty": bool(gi["dirty"]), "pr": r.get("pr")}
+        rows.append({
+            "task": task,
+            "mode": m["mode"],
+            "state": "UI-ONLY" if ui_only else ("UP" if pid else ("PARTIAL" if not m.get("provisioned") else "PARKED")),
+            "slot": slot,
+            "ports": ports,
+            "url": f"http://localhost:{ports['http']}/Monolith" if ports and pid else None,
+            "database": m.get("postgresDb"),
+            "dir": str(env_dir(task)),
+            "logs": str(env_dir(task) / "tomcat" / "logs"),
+            "repos": repos,
+        })
+    return rows
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    if args.json:
+        print(json.dumps({"lanes": status_json()}))
+        return
     print(f"{'LANE':<18} {'STATE':<8} {'SLOT':<5} {'HTTP/HTTPS':<12} {'JDWP':<6} {'DB':<20} {'MEM':<9} {'BRANCHES'}")
     print("-" * 116)
     p0 = tomcat_pid_for(TOMCAT_HOME)
@@ -1880,6 +1951,7 @@ def main() -> None:
     p_new.add_argument("--mode", choices=["full", "ui-only"], default="full")
     p_new.add_argument("--repos", default="", help="Comma-separated repos to create branches/worktrees for: semoss,monolith,web")
     p_new.add_argument("--from", dest="from_ref", default="origin/dev")
+    p_new.add_argument("--pr", type=int, help="Check out the head of this pull request (read-only review lane): needs exactly one repo in --repos; that repo gets a detached worktree at pull/<n>/head, the rest come from --from")
     p_new.add_argument("--branch", help="Name of the branch created in the --repos worktrees (default: lane/<task>)")
     p_new.add_argument("--semoss", help="Attach existing Semoss worktree path (must not be primary checkout)")
     p_new.add_argument("--monolith", help="Attach existing Monolith worktree path (must not be primary checkout)")
@@ -1927,6 +1999,7 @@ def main() -> None:
     p_cfg.set_defaults(func=cmd_config)
 
     p_st = sub.add_parser("status", help="Show all lanes, ports, branches, and memory")
+    p_st.add_argument("--json", action="store_true", help="Machine-readable lanes (state, ports, url, logs folder, repos)")
     p_st.set_defaults(func=cmd_status)
 
     p_rs = sub.add_parser("reset-data", help="Reset lane runtime files and owned Postgres DB from template")

@@ -67,6 +67,8 @@ export type ControllerState = {
   demo: boolean
   toolFound: boolean
   branchFlag: boolean
+  // this copy of semoss-env can check a pull request out (new --pr)
+  prFlag: boolean
   problems: string[]
   mainUp: boolean
   slots: { slot: number; http: number; lane: string | null }[]
@@ -140,7 +142,7 @@ export type Plan = { lane: string | null; action: string; title: string; steps: 
 
 // Turns a request body into the exact commands to run. Everything from the browser is checked here;
 // values only ever become separate arguments, never part of a shell string.
-export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: boolean }): Plan | { error: string } {
+export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: boolean; prFlag?: boolean }): Plan | { error: string } {
   const input = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
   const action = typeof input.action === "string" ? input.action : ""
   if (action === "setup-runtime-base")
@@ -174,11 +176,23 @@ export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: b
   const badFrom = refError(from)
   if (badFrom) return { error: `Start from: ${badFrom}` }
 
+  // a lane that checks a pull request out (read-only review): its repo gets a detached worktree at the PR head
+  let pull: number | null = null
+  if (input.pr !== undefined && input.pr !== null) {
+    const found = issueLinkOf(input.pr)
+    if (!found) return { error: "That pull request is not one of the three repos." }
+    if (!kit.prFlag) return { error: "This copy of semoss-env cannot check out pull requests. Update the kit (git pull in the lanes clone)." }
+    if (repos.length !== 1 || repos[0] !== found.repo) return { error: "A pull request lane has that pull request's repo and nothing else to branch." }
+    if (typeof input.branch === "string" && input.branch && input.branch !== `lane/${task}`) return { error: "A pull request lane has no branch of its own." }
+    pull = found.number
+  }
+
   const args = ["new", task, "--mode", input.mode, "--from", from]
   if (repos.length) {
     args.push("--repos", repos.join(","))
+    if (pull !== null) args.push("--pr", String(pull))
     const branch = typeof input.branch === "string" && input.branch ? input.branch : `lane/${task}`
-    if (branch !== `lane/${task}`) {
+    if (pull === null && branch !== `lane/${task}`) {
       const badBranch = branchError(branch)
       if (badBranch) return { error: `Branch name: ${badBranch}` }
       if (!kit.branchFlag) return { error: `This copy of semoss-env cannot name branches; it always uses lane/${task}.` }
@@ -263,7 +277,7 @@ export function cliConstants(source: string): Record<string, string> {
 // stopped lane keeps its port on paper, and another lane may be running on that port by then.
 export function agentInstructions(lane: Lane, cli: string): string {
   const mine = lane.repos.filter((repo) => repo.role === "branch" || repo.role === "attached")
-  const buildOnly = lane.repos.filter((repo) => repo.role === "build-copy").map((repo) => repo.name)
+  const buildOnly = lane.repos.filter((repo) => repo.role === "build-copy" && !(lane.issue?.pr && repo.name === REPO_NAMES[lane.issue.repo])).map((repo) => repo.name)
   const notHere = lane.repos.filter((repo) => repo.role === "main").map((repo) => repo.name)
   const devServer = `${cli} ui ${lane.task} --package collaboration`
   const lines = [
@@ -275,15 +289,17 @@ export function agentInstructions(lane: Lane, cli: string): string {
     "Work in this lane, not in the main checkouts. Another agent may be working in those, so do not touch them.",
     "",
   ]
-  if (lane.issue) lines.push(`This lane is for GitHub issue ${issueName(lane.issue)} (${issueUrl(lane.issue)}).`, "")
+  if (lane.issue) lines.push(`This lane is for ${lane.issue.pr ? "reviewing pull request" : "GitHub issue"} ${issueName(lane.issue)} (${linkUrl(lane.issue)}).`, "")
   lines.push("## Code", "")
+  const reviewed = lane.issue?.pr ? lane.repos.find((repo) => repo.name === REPO_NAMES[lane.issue!.repo]) : undefined
+  if (reviewed) lines.push(`The pull request's code is checked out here, read-only: ${reviewed.path}. Do not edit it.`, "")
 
   if (mine.length) {
     lines.push("Edit only in these folders. Each is its own git worktree:", "")
     for (const repo of mine)
       lines.push(`- ${repo.name}: ${repo.path} (${repo.branch === "missing" ? "this folder is missing, tell the user" : `branch ${repo.branch}`})`)
     lines.push("")
-  } else {
+  } else if (!reviewed) {
     lines.push("This lane has no folder of its own to edit. Ask the user before you change any code.")
   }
   if (buildOnly.length) {
@@ -345,9 +361,11 @@ export type IssueSummary = IssueRef & { title: string; url: string; labels: stri
 export type IssueComment = { author: string; body: string; createdAt: string }
 export type Issue = IssueSummary & { state: string; body: string; comments: IssueComment[] }
 /** What the page keeps per lane about the issue it was made for. */
-export type IssueLink = IssueRef & { title: string }
+export type IssueLink = IssueRef & { title: string; pr?: true }
 
 export const issueUrl = (ref: IssueRef) => `https://github.com/${GITHUB_REPOS[ref.repo]}/issues/${ref.number}`
+/** Where a lane's link points: its issue, or the pull request it checks out. */
+export const linkUrl = (link: IssueLink) => (link.pr ? `https://github.com/${GITHUB_REPOS[link.repo]}/pull/${link.number}` : issueUrl(link))
 export const issueName = (ref: IssueRef) => `${GITHUB_REPOS[ref.repo]}#${ref.number}`
 
 const repoKeyOf = (owner: string, name: string): RepoKey | null =>
@@ -370,7 +388,7 @@ export function issueLinkOf(raw: unknown): IssueLink | null {
   const input = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
   if (!REPO_KEYS.includes(input.repo as RepoKey) || !Number.isInteger(input.number) || (input.number as number) < 1) return null
   const title = typeof input.title === "string" ? input.title.replace(/\s+/g, " ").trim().slice(0, 200) : ""
-  return { repo: input.repo as RepoKey, number: input.number as number, title }
+  return { repo: input.repo as RepoKey, number: input.number as number, title, ...(input.pr === true ? { pr: true as const } : {}) }
 }
 
 /** The lane name and branch an issue suggests: semoss-3431 on fix-3431-short-title. */
@@ -391,6 +409,11 @@ export function issueDraft(issue: IssueSummary): { task: string; branch: string 
   }
   const branch = slug ? `${kind}-${issue.number}-${slug}` : `${kind}-${issue.number}`
   return { task: `${SHORT_NAMES[issue.repo]}-${issue.number}`, branch: branchError(branch) ? `${kind}-${issue.number}` : branch }
+}
+
+/** What a pull request's review lane is called and made of: semoss-3467 becomes rev-semoss-3467. Web pull requests need no server. */
+export function reviewDraft(pull: IssueRef): { task: string; mode: "full" | "ui-only" } {
+  return { task: `rev-${SHORT_NAMES[pull.repo]}-${pull.number}`, mode: pull.repo === "web" ? "ui-only" : "full" }
 }
 
 const PROMPT_BODY_LIMIT = 20_000
@@ -446,14 +469,22 @@ export const PULL_FILTERS = ["review", "mine", "all"] as const
 export type PullFilter = (typeof PULL_FILTERS)[number]
 
 /** The prompt for a read-only review by an agent; the description is quoted as data, like an issue. */
-export function reviewPrompt(pr: Pull): string {
+export function reviewPrompt(pr: Pull, instructions?: string): string {
   const slug = GITHUB_REPOS[pr.repo]
   const body = pr.body.trim() || "(no description)"
+  const lane = instructions
+    ? [
+        `A lane with this pull request checked out is ready. First read ${instructions}: it names the folder with the code and, when the lane is running, its address.`,
+        "Use it to try what the change claims. Never edit that folder, and do not test against the main server.",
+        "",
+      ]
+    : []
   return [
     `Review GitHub pull request ${issueName(pr)}: ${pr.title}`,
     pr.url,
     `It merges ${pr.head} into ${pr.base}: +${pr.additions} -${pr.deletions} in ${pr.changedFiles} file${pr.changedFiles === 1 ? "" : "s"}.`,
     "",
+    ...lane,
     "This is a read-only review.",
     `- Read the change with \`gh pr diff ${pr.number} -R ${slug}\` and the discussion with \`gh pr view ${pr.number} -R ${slug} --comments\`.`,
     "  Read the code around the change where you need more context.",

@@ -18,6 +18,9 @@
 # production
 /build
 
+# browser screenshots from checking the page
+/.playwright-mcp/
+
 # the throwaway lanes folder `pnpm demo` makes
 /.demo/
 

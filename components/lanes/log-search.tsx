@@ -329,11 +329,14 @@ export function LogSearch({ tasks, initial, autoFocus }: { tasks: string[]; init
           {groups.map(({ task, result }) => (
             <section key={`${task}:${result.file}`} className="flex flex-col gap-2">
               <h3 className="flex flex-wrap items-baseline gap-x-2 text-sm">
-                {!one && (
-                  <Link href={`/lanes/${task}?tab=logs`} className="font-semibold underline decoration-foreground/30 hover:decoration-foreground">
-                    {task}
-                  </Link>
-                )}
+                {!one &&
+                  (task === "main" ? (
+                    <span className="font-semibold">Main server</span>
+                  ) : (
+                    <Link href={`/lanes/${task}?tab=logs`} className="font-semibold underline decoration-foreground/30 hover:decoration-foreground">
+                      {task}
+                    </Link>
+                  ))}
                 <span className="font-mono font-semibold">{result.file}</span>
                 <span className="text-muted-foreground">
                   {result.total} match{result.total === 1 ? "" : "es"}

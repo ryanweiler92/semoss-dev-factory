@@ -13,6 +13,8 @@ export const CLI = path.join(LANES_ROOT, "bin/semoss-env")
 export const JOBS_DIR = path.join(LANES_ROOT, "ui-jobs")
 export const INSTRUCTIONS_DIR = path.join(LANES_ROOT, "agent-instructions")
 export const ISSUES_DIR = path.join(LANES_ROOT, "ui-issues")
+export const LAUNCH_DIR = path.join(LANES_ROOT, "agent-launch")
+export const PREFS_FILE = path.join(LANES_ROOT, "ui-prefs.json")
 
 // Read on every call: the tool can be re-installed while this server runs.
 export function kit() {
@@ -21,7 +23,7 @@ export function kit() {
     source = fs.readFileSync(CLI, "utf8")
   } catch {}
   const { constants, configError } = source.includes('add_parser("config"') ? askTool() : { constants: cliConstants(source), configError: "" }
-  return { found: source !== "", branchFlag: source.includes('"--branch"'), dbPlanFlag: source.includes('"--db-plan"'), constants, configError }
+  return { found: source !== "", branchFlag: source.includes('"--branch"'), dbPlanFlag: source.includes('"--db-plan"'), prFlag: source.includes('"--pr"'), constants, configError }
 }
 
 // Kits from this repo read lanes.env, so ask them; cached until the tool or lanes.env changes.

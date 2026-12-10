@@ -125,7 +125,7 @@ async function readLane(task: string, ps: string | null, job: JobSummary | null,
 const booked = globalThis as { lanesNextRead?: ReturnType<typeof setTimeout> }
 
 export async function readState(): Promise<ControllerState> {
-  const { found, branchFlag, constants, configError } = kit()
+  const { found, branchFlag, prFlag, constants, configError } = kit()
   const jobs = listJobs() // newest first
   const latest = (match: (job: JobSummary) => boolean) => jobs.find(match) ?? null
   const templateJob = latest((job) => job.action === "setup-template-db")
@@ -172,6 +172,7 @@ export async function readState(): Promise<ControllerState> {
     demo: DEMO,
     toolFound: found,
     branchFlag,
+    prFlag,
     problems,
     mainUp,
     slots: SLOTS.map((slot) => ({

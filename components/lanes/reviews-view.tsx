@@ -1,18 +1,20 @@
 "use client"
 
 // Open pull requests to review: the list, the picked one, and a read-only review prompt for an agent.
-import { ExternalLinkIcon } from "lucide-react"
+import { ExternalLinkIcon, GitPullRequestArrowIcon } from "lucide-react"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import * as React from "react"
 
-import { ago, useNow } from "@/components/lanes/bits"
+import { AgentOption, queueAgent } from "@/components/lanes/auto-start"
+import { ago, sendCommand, useNow } from "@/components/lanes/bits"
 import { GithubText, Label, PromptButton, SearchBox, Segmented, readJson, useJson } from "@/components/lanes/filters"
 import { PasteLink, REPO_OPTIONS, refFromKey } from "@/components/lanes/issues-view"
+import { StartAgent } from "@/components/lanes/launch"
 import { PageHeader } from "@/components/lanes/lane-parts"
 import { useLaneState } from "@/components/lanes/provider"
 import { Button } from "@/components/ui/button"
-import { GITHUB_REPOS, type Pull, type PullFilter, type PullSummary, type RepoKey, issueName, reviewPrompt } from "@/lib/lanes/logic"
+import { GITHUB_REPOS, type Lane, type Pull, type PullFilter, type PullSummary, type RepoKey, issueName, reviewDraft, reviewPrompt, taskError } from "@/lib/lanes/logic"
 import { cn } from "@/lib/utils"
 
 const FILTERS: { value: PullFilter; label: string }[] = [
@@ -28,6 +30,62 @@ function decision(pull: PullSummary) {
   return null
 }
 
+/** The lane that has this pull request checked out for review, if there is one. */
+const reviewLane = (lanes: Lane[], ref: { repo: RepoKey; number: number }) => lanes.find((lane) => lane.issue?.pr && lane.issue.repo === ref.repo && lane.issue.number === ref.number)
+
+/** Makes the review lane (the pull request's head, read-only) and goes to it. */
+function ReviewInLane({ pull }: { pull: Pull }) {
+  const state = useLaneState()
+  const router = useRouter()
+  const [busy, setBusy] = React.useState(false)
+  const [problem, setProblem] = React.useState<string | null>(null)
+  const [thenAgent, setThenAgent] = React.useState(true)
+  const draft = reviewDraft(pull)
+  const blocked = !state.toolFound
+    ? "The lane tool was not found."
+    : !state.prFlag
+      ? "This copy of semoss-env cannot check out pull requests yet. Update the lanes clone (git pull) and reload this page."
+      : !state.setup.runtimeBase
+        ? "Make the runtime base on the Setup page first."
+        : taskError(draft.task, state.lanes.map((lane) => lane.task))
+
+  async function make() {
+    setBusy(true)
+    setProblem(null)
+    const failed = await sendCommand({
+      action: "new",
+      task: draft.task,
+      mode: draft.mode,
+      repos: [pull.repo],
+      from: "origin/dev",
+      fetch: true,
+      pr: { repo: pull.repo, number: pull.number },
+      issue: { repo: pull.repo, number: pull.number, title: pull.title, pr: true },
+    })
+    setBusy(false)
+    if (failed) return setProblem(failed)
+    if (thenAgent) queueAgent(draft.task)
+    router.push(`/lanes/${draft.task}`)
+  }
+
+  return (
+    <>
+      <Button disabled={busy || Boolean(blocked)} onClick={make} title={blocked || undefined}>
+        <GitPullRequestArrowIcon data-icon="inline-start" />
+        {busy ? "Starting" : "Review in a lane"}
+      </Button>
+      <div className="basis-full empty:hidden">
+        <AgentOption checked={thenAgent} onChange={setThenAgent} />
+      </div>
+      {problem && (
+        <p role="alert" className="basis-full text-sm text-destructive">
+          {problem}
+        </p>
+      )}
+    </>
+  )
+}
+
 function PullDetail({ pullKey }: { pullKey: string }) {
   const state = useLaneState()
   const now = useNow()
@@ -38,7 +96,8 @@ function PullDetail({ pullKey }: { pullKey: string }) {
   if (loading) return <p role="status" className="text-sm text-muted-foreground">Reading {issueName(ref)} from GitHub...</p>
   if (error || !pull) return <p role="alert" className="text-sm text-destructive">Could not read {issueName(ref)}. {error}</p>
   // a lane that already has this branch checked out can be used to try the change
-  const lane = state.lanes.find((other) => other.repos.some((repo) => repo.branch === pull.head && repo.role !== "main"))
+  const made = reviewLane(state.lanes, pull)
+  const lane = state.lanes.find((other) => other !== made && !other.issue?.pr && other.repos.some((repo) => repo.branch === pull.head && repo.role !== "main"))
   return (
     <article aria-labelledby="pull-title" className="flex flex-col gap-4">
       <div className="flex flex-col gap-2">
@@ -64,10 +123,17 @@ function PullDetail({ pullKey }: { pullKey: string }) {
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
+        {made ? (
+          <Button nativeButton={false} render={<Link href={`/lanes/${made.task}?tab=agent`} />}>
+            Open lane {made.task}
+          </Button>
+        ) : (
+          <ReviewInLane pull={pull} />
+        )}
         <PromptButton
-          variant="default"
+          variant="outline"
           title="Copies a read-only review task for your agent, with this pull request's description, read from GitHub now"
-          build={() => readJson<Pull>(`/api/pulls/${pull.repo}/${pull.number}`).then(reviewPrompt)}
+          build={() => readJson<Pull>(`/api/pulls/${pull.repo}/${pull.number}`).then((found) => reviewPrompt(found))}
         >
           Copy review prompt
         </PromptButton>
@@ -81,9 +147,14 @@ function PullDetail({ pullKey }: { pullKey: string }) {
           </Button>
         )}
       </div>
+      {made?.instructions && (
+        <StartAgent task={made.task} build={() => Promise.resolve(reviewPrompt(pull, made.instructions!))}>
+          Start review agent
+        </StartAgent>
+      )}
       <p className="text-sm text-pretty text-muted-foreground">
-        The prompt asks for findings only: no edits, no approval, no comments. Checking a pull request out into its own lane to try it is the next step for this
-        page.
+        Review in a lane checks this pull request out into its own lane (read-only, and it starts so you can try it), then your agent can run it. The prompt asks
+        for findings only: no edits, no approval, no comments.
       </p>
       <GithubText text={pull.body} className="rounded-lg border bg-card p-4" />
     </article>
@@ -91,6 +162,7 @@ function PullDetail({ pullKey }: { pullKey: string }) {
 }
 
 export function ReviewsView() {
+  const state = useLaneState()
   const router = useRouter()
   const params = useSearchParams()
   const now = useNow()
@@ -156,6 +228,7 @@ export function ReviewsView() {
                             <span>{pull.author}</span>
                             {ago(pull.updatedAt, now) && <span>{ago(pull.updatedAt, now)}</span>}
                             {decision(pull)}
+                            {reviewLane(state.lanes, pull) && <Label tone="ready">lane {reviewLane(state.lanes, pull)!.task}</Label>}
                           </span>
                         </button>
                       </li>

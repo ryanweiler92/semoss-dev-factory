@@ -18,6 +18,12 @@ This links `<lanes root>/bin` and `<lanes root>/scripts` to this folder, so a `g
 Real files already there are moved to `<lanes root>/kit-backup-<time>/`. If `<lanes root>/lanes.env` is
 missing it writes one from `lanes.env.example`.
 
+## Commands an agent can use
+
+- `semoss-env status --json`: every lane's state, ports, url, logs folder and repos, for scripts and agents.
+- `semoss-env new <lane> --repos <one repo> --pr <n>`: check a pull request's head out (`pull/<n>/head`, forks included)
+  into a detached worktree for a read-only review. Needs exactly one repo in `--repos`; cannot be combined with `--branch`.
+
 ## Machine settings
 
 Everything machine-specific lives in `<lanes root>/lanes.env`, never in git: workspace path, Java 25,
