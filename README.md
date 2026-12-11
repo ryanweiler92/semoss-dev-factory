@@ -43,6 +43,9 @@ Then open http://localhost:3000. The server listens on this Mac only (127.0.0.1)
 - A different lanes folder: `LANES_ROOT=/path/to/.lanes pnpm dev`
 - Each button click is one job. Its record and output are kept in `<lanes folder>/ui-jobs`
   (the newest 40). Jobs keep running if this server restarts.
+- **Build UI** (a lane's `...` menu, when the lane has its own SemossWeb folder) runs `pnpm run build` there, or one
+  app with **Only client / collaboration / playground**, so the lane's pages show its own UI instead of the main
+  server's. The first build restarts a running lane once; later builds show up on a browser reload.
 - **Show logs** on a lane follows its server's own log files (`<lane>/tomcat/logs`: `catalina.out`,
   `semossLog.log`, today's access log and Tomcat log; plus its Redis log). A log opens at its end
   (the last 256 KB) and is read on once a second while the tab is in view. Tint and toggles by level,

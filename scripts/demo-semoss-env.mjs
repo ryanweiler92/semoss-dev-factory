@@ -232,6 +232,35 @@ const commands = {
     await start(meta)
   },
 
+  async "ui-build"() {
+    const meta = readMeta()
+    const web = meta.repos.SemossWeb.path
+    if (web === mainWeb) die(`Lane '${task}' has no SemossWeb worktree of its own (it uses the primary checkout); refusing to build there. Create the lane with \`--repos web\` to build its UI.`)
+    const only = value("--package", "")
+    await say(`Installing frontend dependencies in ${web}...`, 1200)
+    await say(`Building ${only ? `@semoss/${only} and the libraries it uses` : "every SemossWeb package"}...`)
+    for (const pkg of only ? [only] : ["client", "collaboration", "playground"]) {
+      await say(`@semoss/${pkg}:build: vite build --configLoader runner --mode production`, 1800)
+      fs.mkdirSync(path.join(web, "packages", pkg, "dist"), { recursive: true })
+      fs.writeFileSync(path.join(web, "packages", pkg, "dist/index.html"), "")
+    }
+    console.log("UI built in 41.7s.")
+    const context = path.join(tomcat, "conf/Catalina/localhost/SemossWeb.xml")
+    if (meta.mode !== "full" || !fs.existsSync(context)) return
+    const running = Boolean(readState().running[task])
+    if (!fs.readFileSync(context, "utf8").includes(`docBase="${web}"`)) {
+      if (running) {
+        console.log(`First UI build in lane '${task}': restarting its Tomcat so it serves this build instead of the primary one...`)
+        await stop()
+      }
+      fs.writeFileSync(context, `<Context docBase="${web}"\n         path="/SemossWeb"\n         reloadable="false"/>\n`)
+    }
+    const missing = ["client", "collaboration", "playground"].filter((pkg) => !fs.existsSync(path.join(web, "packages", pkg, "dist/index.html")))
+    if (missing.length) console.log(`Note: not built in this lane, so not served by it: ${missing.join(", ")}. \`semoss-env ui-build ${task}\` builds everything.`)
+    if (running) await start(meta)
+    else console.log(`Lane '${task}' is not running; it serves this build once it starts (\`semoss-env up ${task}\`).`)
+  },
+
   async "reset-data"() {
     const meta = readMeta()
     if (meta.mode !== "full") die(`Lane '${task}' is ui-only and has no runtime data.`)

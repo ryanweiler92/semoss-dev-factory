@@ -43,7 +43,8 @@ Redis and ports, without touching the main checkouts or the main server on :9090
   (template `kit/lanes.env.example`).
 - The page asks the tool instead of parsing it: `semoss-env config --json`, `semoss-env db-plan --json`. It detects
   optional flags by looking for them in the tool source (`kit()` in `config.ts`), so an older kit still works.
-- Rules that exist in both halves must change together: `TASK_RE` / reserved names, slot ports, `dbSettingsFor`.
+- Rules that exist in both halves must change together: `TASK_RE` / reserved names, slot ports, `dbSettingsFor`,
+  the UI apps a lane can build (`STATIC_WEB_PACKAGES` / `WEB_PACKAGES`).
 - A new tool flag or command that the page uses also needs the demo stand-in `scripts/demo-semoss-env.mjs`.
 - Lane databases: `security` is never shared with main (lane startup deletes records for apps missing from its
   snapshot folders). The tool refuses `security:shared`; keep that.

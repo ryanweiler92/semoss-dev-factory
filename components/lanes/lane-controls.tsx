@@ -1,7 +1,7 @@
 "use client"
 
 // Start, reload, stop and the rest for one lane, with the two questions asked before a removal or a reset.
-import { EllipsisIcon, HammerIcon, PlayIcon, RefreshCwIcon, RotateCcwIcon, SquareIcon, Trash2Icon } from "lucide-react"
+import { AppWindowIcon, EllipsisIcon, HammerIcon, PlayIcon, RefreshCwIcon, RotateCcwIcon, SquareIcon, Trash2Icon } from "lucide-react"
 import * as React from "react"
 
 import { sendCommand } from "@/components/lanes/bits"
@@ -20,7 +20,7 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { StatefulButton } from "@/components/ui/stateful-button"
-import type { Lane } from "@/lib/lanes/logic"
+import { type Lane, WEB_PACKAGES } from "@/lib/lanes/logic"
 
 export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean }) {
   const { refresh } = useLanes()
@@ -38,6 +38,8 @@ export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean 
   const dirty = lane.repos.filter((repo) => repo.dirty && (repo.role === "branch" || repo.role === "build-copy"))
   const branches = [...new Set(lane.repos.filter((repo) => repo.role === "branch").map((repo) => repo.branch))]
   const ownDb = full && !lane.dbShared && lane.db !== ""
+  // a build in the main checkout would change the main server's UI, so only a lane with its own SemossWeb folder gets one
+  const ownWeb = lane.repos.some((repo) => repo.name === "SemossWeb" && repo.role !== "main")
   const size = compact ? "sm" : "default"
 
   function ask(what: "rm" | "reset-data") {
@@ -121,6 +123,29 @@ export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean 
                     Reset data...
                   </DropdownMenuItem>
                 </DropdownMenuGroup>
+                {ownWeb && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuGroup
+                      title={
+                        lane.servesMainWeb
+                          ? "Builds this lane's SemossWeb. The first build restarts the lane if it is running, so it serves its own UI instead of the main server's"
+                          : "Builds this lane's SemossWeb. The lane serves the new build without a restart"
+                      }
+                    >
+                      <DropdownMenuItem onClick={() => run("ui-build")}>
+                        <AppWindowIcon />
+                        Build UI
+                      </DropdownMenuItem>
+                      {WEB_PACKAGES.map((pkg) => (
+                        <DropdownMenuItem key={pkg} onClick={() => run("ui-build", { package: pkg })}>
+                          <span aria-hidden className="size-4" />
+                          Only {pkg}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuGroup>
+                  </>
+                )}
                 <DropdownMenuSeparator />
                 <DropdownMenuGroup>
                   <DropdownMenuItem onClick={() => ask("rm")}>

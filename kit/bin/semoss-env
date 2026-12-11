@@ -107,6 +107,8 @@ VITE_BASE_PORTS = {
     "automation": 5179,
     "collaboration": 5180,
 }
+# the apps a lane's Tomcat serves from packages/<name>/dist; ui-build --package takes one of them
+STATIC_WEB_PACKAGES = ("client", "collaboration", "playground")
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -873,7 +875,7 @@ def rebind_runtime_slot(task: str, meta: dict, old_slot: int, new_slot: int) -> 
 
 
 def has_built_web_dist(web_root: Path) -> bool:
-    return any((web_root / "packages" / p / "dist" / "index.html").is_file() for p in ("client", "collaboration", "playground"))
+    return any((web_root / "packages" / p / "dist" / "index.html").is_file() for p in STATIC_WEB_PACKAGES)
 
 
 def resolved_static_web_root(meta: dict) -> Path:
@@ -1222,7 +1224,7 @@ def print_urls(task: str, meta: dict) -> None:
     if (doc_web / "packages/collaboration/dist/index.html").is_file():
         print(f"  Collaboration: https://{MS_HOST}:{ports['https']}/SemossWeb/packages/collaboration/dist/#/login")
     if lane_web != doc_web:
-        print(f"  Note:          '{lane_web}' has no built dist/; static URLs above serve baseline SemossWeb. Use `semoss-env ui {task}` for live Vite HMR.")
+        print(f"  Note:          '{lane_web}' has no built dist/; static URLs above serve baseline SemossWeb. Build it with `semoss-env ui-build {task}`, or use `semoss-env ui {task}` for live Vite HMR.")
     print(f"  Stamp:         http://localhost:{ports['http']}/Monolith/env-stamp.json")
     print(f"  JDWP Debug:    127.0.0.1:{ports['debug']}")
     print(f"  Postgres DB:   {meta['postgresDb']} ({meta.get('dbMode')})  |  Redis: {ports['redis'] if meta.get('redis', True) else 'off'}")
@@ -1754,6 +1756,57 @@ def cmd_ui(args: argparse.Namespace) -> None:
         lease_file.unlink(missing_ok=True)
 
 
+def cmd_ui_build(args: argparse.Namespace) -> None:
+    task = validate_task(args.task)
+    meta = load_meta(task)
+    web_root = Path(meta["repos"]["SemossWeb"]["path"])
+    # the primary Tomcat serves that checkout's dist/ as it is: a build there would change the UI on :9090
+    if web_root.resolve() == BASE_SEMOSSWEB.resolve():
+        die(f"Lane '{task}' has no SemossWeb worktree of its own (it uses the primary checkout); refusing to build there. "
+            "Create the lane with `--repos web` to build its UI.")
+    if not web_root.is_dir():
+        die(f"SemossWeb folder of lane '{task}' is missing: {web_root}")
+
+    scope = ["--filter", f"@semoss/{args.package}..."] if args.package else []
+    pnpm = pnpm_command()
+    t0 = time.monotonic()
+    # on every build, not only in a fresh worktree: a no-op when up to date, and stale packages fail the build in odd ways
+    print(f"Installing frontend dependencies in {web_root}...")
+    if run([*pnpm, "install", "--frozen-lockfile", *scope], cwd=web_root, check=False).returncode != 0:
+        die(f"pnpm install failed in {web_root}; nothing was built.")
+    print(f"Building {f'@semoss/{args.package} and the libraries it uses' if args.package else 'every SemossWeb package'}...")
+    if run([*pnpm, *scope, "run", "build"], cwd=web_root, check=False).returncode != 0:
+        die(f"UI build failed in {web_root}; the lane serves what it served before.")
+    print(f"UI built in {time.monotonic() - t0:.1f}s.")
+    if meta["mode"] != "full" or not meta.get("provisioned", False):
+        return
+
+    tc = env_dir(task) / "tomcat"
+    ctx = tc / "conf" / "Catalina" / "localhost" / "SemossWeb.xml"
+    with global_lock():
+        meta = load_meta(task)
+        running = tomcat_pid_for(tc) is not None
+        if not (ctx.exists() and f'docBase="{resolved_static_web_root(meta)}"' in ctx.read_text(encoding="utf-8")):
+            # Tomcat reads its /SemossWeb folder only at startup, and this lane's still names the primary build
+            if running:
+                print(f"First UI build in lane '{task}': restarting its Tomcat so it serves this build instead of the primary one...")
+                res = run(["bash", str(LANE_TOMCAT), "stop"], env=tomcat_env(task, meta), check=False)
+                if res.returncode != 0 or tomcat_pid_for(tc):
+                    die(f"Failed stopping Tomcat; the UI is built and is served once the lane restarts (`semoss-env down {task}`, then `up`).")
+            configure_tomcat(task, meta)
+            if running and run(["bash", str(LANE_TOMCAT), "start"], env=tomcat_env(task, meta), check=False).returncode != 0:
+                die(f"Lane '{task}' did not come back up after the restart; see its logs, then `semoss-env up {task}`.")
+        write_stamp(task, meta)
+
+    missing = [p for p in STATIC_WEB_PACKAGES if not (web_root / "packages" / p / "dist" / "index.html").is_file()]
+    if missing:
+        print(f"Note: not built in this lane, so not served by it: {', '.join(missing)}. `semoss-env ui-build {task}` builds everything.")
+    if running:
+        print_urls(task, meta)
+    else:
+        print(f"Lane '{task}' is not running; it serves this build once it starts (`semoss-env up {task}`).")
+
+
 def footprint_mb(pid: int | None) -> str:
     if not pid:
         return "-"
@@ -1928,10 +1981,11 @@ def cmd_config(args: argparse.Namespace) -> None:
         "LANE_JAVA_VERSIONS": " ".join(LANE_JAVA_VERSIONS), "RUNTIME_CONFIG_DIR": str(RUNTIME_CONFIG_DIR),
         "MS_HOST": MS_HOST, "PG_TEMPLATE": PG_TEMPLATE,
     }
+    # RG_BIN is not checked: without ripgrep clone_runtime walks the files itself
     checks = {
         "WORKSPACE": WORKSPACE, "TOMCAT_HOME": TOMCAT_HOME, "BASE_SEMOSS": BASE_SEMOSS, "BASE_MONOLITH": BASE_MONOLITH,
         "RUNTIME_CONFIG_DIR": RUNTIME_CONFIG_DIR / "RDF_Map.prop",
-        "MVN_BIN": MVN_BIN, "PG_BIN": PG_BIN / "psql", "REDIS_BIN": REDIS_BIN, "RG_BIN": RG_BIN,
+        "MVN_BIN": MVN_BIN, "PG_BIN": PG_BIN / "psql", "REDIS_BIN": REDIS_BIN,
         "LANE_JAVA_HOME": Path(LANE_JAVA_HOME) / "bin" / "java" if LANE_JAVA_HOME else None,
     }
     missing = [k for k, p in checks.items() if p is None or not p.exists()]
@@ -1987,6 +2041,11 @@ def main() -> None:
     p_ui.add_argument("--backend", default="self", help="Target running lane name or '0' for baseline :9090")
     p_ui.add_argument("--port", type=int)
     p_ui.set_defaults(func=cmd_ui)
+
+    p_uib = sub.add_parser("ui-build", help="Build the lane's SemossWeb (pnpm run build) so the lane serves its own UI")
+    p_uib.add_argument("task")
+    p_uib.add_argument("--package", choices=STATIC_WEB_PACKAGES, help="Build only this app and the libraries it uses (default: every package)")
+    p_uib.set_defaults(func=cmd_ui_build)
 
     p_plan = sub.add_parser("db-plan", help="Show what each lane database would get (sizes, warnings) without creating anything")
     p_plan.add_argument("--db-plan", help="Per-database settings over LANE_DB_PLAN, e.g. modellogs:snapshot_copy,themes:fresh_copy (settings: snapshot_copy fresh_copy empty no_chats shared)")

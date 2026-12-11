@@ -15,6 +15,8 @@ export const REPO_KEYS = ["semoss", "monolith", "web"] as const
 export type RepoKey = (typeof REPO_KEYS)[number]
 export type RepoName = "Semoss" | "Monolith" | "SemossWeb"
 export const REPO_NAMES: Record<RepoKey, RepoName> = { semoss: "Semoss", monolith: "Monolith", web: "SemossWeb" }
+// The SemossWeb apps a lane can build on their own; mirrors STATIC_WEB_PACKAGES in semoss-env.
+export const WEB_PACKAGES = ["client", "collaboration", "playground"] as const
 
 export type JobSummary = {
   id: string
@@ -142,7 +144,7 @@ export type Plan = { lane: string | null; action: string; title: string; steps: 
 
 // Turns a request body into the exact commands to run. Everything from the browser is checked here;
 // values only ever become separate arguments, never part of a shell string.
-export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: boolean; prFlag?: boolean }): Plan | { error: string } {
+export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: boolean; prFlag?: boolean; uiBuildFlag?: boolean }): Plan | { error: string } {
   const input = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
   const action = typeof input.action === "string" ? input.action : ""
   if (action === "setup-runtime-base")
@@ -160,6 +162,12 @@ export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: b
   if (action === "down") return one(`Stop ${task}`, "down", task)
   if (action === "reload") return one(`Reload ${task}`, "reload", task)
   if (action === "reload-full") return one(`Rebuild ${task} in full`, "reload", task, "--full")
+  if (action === "ui-build") {
+    if (!kit.uiBuildFlag) return { error: "This copy of semoss-env cannot build the UI. Update the kit (git pull in the lanes clone)." }
+    const pkg = WEB_PACKAGES.find((name) => name === input.package)
+    if (input.package !== undefined && input.package !== null && !pkg) return { error: "Unknown UI app." }
+    return pkg ? one(`Build ${pkg} in ${task}`, "ui-build", task, "--package", pkg) : one(`Build the UI of ${task}`, "ui-build", task)
+  }
   if (action === "reset-data") return one(`Reset the data of ${task}`, "reset-data", task)
   // --yes: the tool would otherwise wait for a typed answer; the page has already asked
   if (action === "rm") return one(`Remove ${task}`, "rm", task, "--yes", ...(input.force === true ? ["--force"] : []))
@@ -336,8 +344,11 @@ export function agentInstructions(lane: Lane, cli: string): string {
       `- Never test against :${MAIN_PORT}. That is the main server.`,
       `- You cannot build or restart the lane. When your edits are ready to try, ask the user to reload it (Reload in the lanes page, or: ${cli} reload ${lane.task}).`
     )
+    const buildUi = `Build UI in the lanes page, or: ${cli} ui-build ${lane.task}`
     if (lane.servesMainWeb)
-      lines.push(`- UI changes do not show on the lane's server: it serves the main server's build of SemossWeb. To see them, the user runs the lane's dev server (${devServer}).`)
+      lines.push(`- UI changes do not show on the lane's server: it serves the main server's build of SemossWeb. To see them, ask the user to build the lane's UI (${buildUi}) or to run the lane's dev server (${devServer}).`)
+    else if (mine.some((repo) => repo.name === "SemossWeb"))
+      lines.push(`- UI changes show on the lane's server only after its UI is built again. Ask the user to do that (${buildUi}).`)
     lines.push(
       `- Logs: ${lane.dir}/tomcat/logs/semossLog.log and catalina.out`,
       `- Config and data: ${lane.dir}/runtime (its own RDF_Map.prop and database copies)`,

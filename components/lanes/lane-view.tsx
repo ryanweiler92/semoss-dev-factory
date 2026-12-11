@@ -87,7 +87,7 @@ function Overview({ lane, cli }: { lane: Lane; cli: string }) {
           <div className="flex flex-col gap-2 text-sm">
             <p className="text-pretty">
               {full
-                ? "This lane has its own SemossWeb folder but no build of it yet, so its pages show the main server's UI. To see your UI changes, run its dev server in a terminal:"
+                ? "This lane has its own SemossWeb folder but no build of it yet, so its pages show the main server's UI. To see your UI changes there, choose Build UI in the ... menu above. For live reload while you edit, run its dev server in a terminal:"
                 : "To see this lane's UI, run its dev server in a terminal:"}
             </p>
             <Command text={`${cli} ui ${lane.task} --package collaboration`} />

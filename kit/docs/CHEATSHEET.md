@@ -51,6 +51,12 @@ semoss-env reload my-feat --full      # force clean full WAR rebuild
 # Run Vite HMR against any verified running lane (or baseline 0)
 semoss-env ui my-feat --package client --backend my-feat
 
+# Build the lane's own SemossWeb (pnpm install --frozen-lockfile, then pnpm run build) so its static URLs serve the lane's UI.
+# Needs a SemossWeb worktree in the lane (--repos web); the primary checkout is refused. The first build restarts a running
+# lane once (its Tomcat was serving the primary build); later builds are live without a restart.
+semoss-env ui-build my-feat
+semoss-env ui-build my-feat --package collaboration   # one app and the libraries it uses: client | collaboration | playground
+
 # Park a lane (0 MB RAM; keeps worktrees, runtime files, and Postgres DB intact) & resume later
 semoss-env down my-feat
 semoss-env up my-feat

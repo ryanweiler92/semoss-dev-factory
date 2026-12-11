@@ -32,6 +32,7 @@ BASE_MONOLITH = WORKSPACE / "Monolith"
 BASE_SEMOSSWEB = TOMCAT_HOME / "webapps" / "SemossWeb"
 MS_HOST = "demo-host.local"
     p_new.add_argument("--branch")
+    p_uib = sub.add_parser("ui-build")
 HEADER
 exec "${process.execPath}" "${standIn}" "${root}" "$@"
 `,

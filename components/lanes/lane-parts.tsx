@@ -16,6 +16,7 @@ export const VERBS: Record<string, string> = {
   down: "Stopping",
   reload: "Reloading",
   "reload-full": "Rebuilding",
+  "ui-build": "Building its UI",
   "reset-data": "Resetting its data",
   rm: "Removing",
 }

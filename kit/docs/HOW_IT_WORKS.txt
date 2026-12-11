@@ -65,6 +65,11 @@ OTHER COMMANDS
   status       lanes, slots, ports, DBs, branches, per-JVM memory footprint
   ui <task> --package client|collaboration|playground --backend <task|0>
                run Vite from the lane's SemossWeb worktree, proxying to a verified running backend (0 = primary :9090); picks a free Vite port
+  ui-build <task> [--package client|collaboration|playground]
+               in the lane's own SemossWeb worktree (the primary checkout is refused): pnpm install --frozen-lockfile, then
+               pnpm run build (with --package: both narrowed by --filter "@semoss/<package>..."). The first build rewrites
+               SemossWeb.xml to the lane's worktree and restarts a running lane's Tomcat; later builds are served as they land.
+               Once a lane serves its own worktree, an app with no dist/ there is not served (a note lists them).
   reset-data   re-clone runtime from runtime-base and DB from semoss_template
   rm <task>    teardown; refuses dirty managed worktrees without --force; drops only lane-owned DBs
   modes: full (Java+Tomcat) or ui-only (just a SemossWeb worktree, ~0.5 GB, no extra JVM)
