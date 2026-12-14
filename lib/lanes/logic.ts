@@ -14,6 +14,7 @@ export function slotPorts(slot: number) {
 export const REPO_KEYS = ["semoss", "monolith", "web"] as const
 export type RepoKey = (typeof REPO_KEYS)[number]
 export type RepoName = "Semoss" | "Monolith" | "SemossWeb"
+export type Checkout = "worktree" | "clone"
 export const REPO_NAMES: Record<RepoKey, RepoName> = { semoss: "Semoss", monolith: "Monolith", web: "SemossWeb" }
 // The SemossWeb apps a lane can build on their own; mirrors STATIC_WEB_PACKAGES in semoss-env.
 export const WEB_PACKAGES = ["client", "collaboration", "playground"] as const
@@ -34,9 +35,10 @@ export type JobSummary = {
 export type RepoInfo = {
   name: RepoName
   path: string
-  // branch: own worktree on the lane's branch. build-copy: own worktree, no branch, only built from.
-  // attached: a worktree the lane was pointed at. main: the main checkout itself.
+  // branch and build-copy are managed by the lane. Attached and main checkouts are external.
   role: "branch" | "build-copy" | "attached" | "main"
+  // The original name can differ from the current branch after a switch in another app.
+  branchCreated: string | null
   branch: string
   dirty: boolean
 }
@@ -44,17 +46,19 @@ export type RepoInfo = {
 export type Lane = {
   task: string
   mode: "full" | "ui-only"
+  checkout: Checkout
   state: "ready" | "starting" | "stopped" | "unfinished" | "unknown" | "ui-only"
   slot: number | null
   db: string
   dbShared: boolean
+  sharedSchemas?: string[]
   redis: boolean
   scheduler: boolean
   createdAt: string
   dir: string
   repos: RepoInfo[]
   links: { label: string; url: string }[]
-  // SemossWeb has its own worktree but no build, so the lane serves the main server's UI
+  // SemossWeb has its own checkout but no build, so the lane serves the main server's UI
   servesMainWeb: boolean
   job: JobSummary | null
   // this lane's instruction file for agents (see instructions.ts); null while the lane has none
@@ -69,6 +73,8 @@ export type ControllerState = {
   demo: boolean
   toolFound: boolean
   branchFlag: boolean
+  checkoutFlag: boolean
+  syncConfigFlag: boolean
   // this copy of semoss-env can check a pull request out (new --pr)
   prFlag: boolean
   problems: string[]
@@ -120,10 +126,12 @@ export const DB_SETTING_LABELS: Record<DbSetting, string> = {
 export type DbPlanRow = { database: string; kind: "pg" | "h2"; setting: DbSetting; copyBytes: number | null; engines: number }
 export type DbPlanReport = { rows: DbPlanRow[]; warnings: string[]; errors: string[]; default: string }
 
-/** The settings a database can take: H2 files only copy or empty; no_chats is for modellogs; security is never shared. */
+// Sharing these would let lane startup remove main's records or run its jobs.
+const PRIVATE_DBS = ["security", "scheduler"]
+
 export function dbSettingsFor(row: Pick<DbPlanRow, "database" | "kind">): DbSetting[] {
-  if (row.kind === "h2") return ["snapshot_copy", "empty"]
-  return DB_SETTINGS.filter((s) => (s !== "no_chats" || row.database === "modellogs") && (s !== "shared" || row.database !== "security"))
+  if (row.kind === "h2") return ["snapshot_copy", "fresh_copy", "empty"]
+  return DB_SETTINGS.filter((s) => (s !== "no_chats" || row.database === "modellogs") && (s !== "shared" || !PRIVATE_DBS.includes(row.database)))
 }
 
 /** Overrides as the tool's --db-plan value, e.g. "modellogs:snapshot_copy,themes:fresh_copy". */
@@ -134,6 +142,7 @@ export function dbPlanArg(raw: unknown): string | { error: string } {
   for (const [name, setting] of Object.entries(raw as Record<string, unknown>)) {
     if (!/^[a-z0-9_]{1,63}$/.test(name)) return { error: `Databases: "${name}" is not a database name.` }
     if (typeof setting !== "string" || !(DB_SETTINGS as readonly string[]).includes(setting)) return { error: `Databases: unknown setting for ${name}.` }
+    if (PRIVATE_DBS.includes(name) && setting === "shared") return { error: `The ${name} database cannot be shared with main.` }
     parts.push(`${name}:${setting}`)
   }
   return parts.join(",")
@@ -144,7 +153,7 @@ export type Plan = { lane: string | null; action: string; title: string; steps: 
 
 // Turns a request body into the exact commands to run. Everything from the browser is checked here;
 // values only ever become separate arguments, never part of a shell string.
-export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: boolean; prFlag?: boolean; uiBuildFlag?: boolean }): Plan | { error: string } {
+export function planJob(raw: unknown, kit: { branchFlag: boolean; checkoutFlag?: boolean; dbPlanFlag?: boolean; prFlag?: boolean; uiBuildFlag?: boolean; syncConfigFlag?: boolean }): Plan | { error: string } {
   const input = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
   const action = typeof input.action === "string" ? input.action : ""
   if (action === "setup-runtime-base")
@@ -162,6 +171,10 @@ export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: b
   if (action === "down") return one(`Stop ${task}`, "down", task)
   if (action === "reload") return one(`Reload ${task}`, "reload", task)
   if (action === "reload-full") return one(`Rebuild ${task} in full`, "reload", task, "--full")
+  if (action === "sync-config") {
+    if (!kit.syncConfigFlag) return { error: "Update the lanes kit to sync configuration from main." }
+    return one(`Sync config for ${task}`, "sync-config", task)
+  }
   if (action === "ui-build") {
     if (!kit.uiBuildFlag) return { error: "This copy of semoss-env cannot build the UI. Update the kit (git pull in the lanes clone)." }
     const pkg = WEB_PACKAGES.find((name) => name === input.package)
@@ -174,6 +187,8 @@ export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: b
   if (action !== "new") return { error: "Unknown action." }
 
   if (input.mode !== "full" && input.mode !== "ui-only") return { error: "Unknown lane type." }
+  if (input.checkout !== undefined && input.checkout !== "worktree" && input.checkout !== "clone") return { error: "Unknown checkout type." }
+  if (input.checkout === "clone" && !kit.checkoutFlag) return { error: "This copy of semoss-env cannot create full clones. Update the kit or choose worktrees." }
   const full = input.mode === "full"
   const asked = Array.isArray(input.repos) ? input.repos : []
   if (asked.some((key) => !REPO_KEYS.includes(key as RepoKey))) return { error: "Unknown repo." }
@@ -184,7 +199,7 @@ export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: b
   const badFrom = refError(from)
   if (badFrom) return { error: `Start from: ${badFrom}` }
 
-  // a lane that checks a pull request out (read-only review): its repo gets a detached worktree at the PR head
+  // A review lane checks out the pull request head with no branch.
   let pull: number | null = null
   if (input.pr !== undefined && input.pr !== null) {
     const found = issueLinkOf(input.pr)
@@ -196,6 +211,7 @@ export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: b
   }
 
   const args = ["new", task, "--mode", input.mode, "--from", from]
+  if (input.checkout === "clone") args.push("--checkout", "clone")
   if (repos.length) {
     args.push("--repos", repos.join(","))
     if (pull !== null) args.push("--pr", String(pull))
@@ -209,12 +225,17 @@ export function planJob(raw: unknown, kit: { branchFlag: boolean; dbPlanFlag?: b
   }
   if (input.fetch === true) args.push("--fetch")
   if (full) {
-    args.push("--db", input.sharedDb === true ? "shared" : "isolated", "--redis", input.redis === false ? "off" : "on")
-    if (input.sharedDb !== true) {
-      const dbPlan = dbPlanArg(input.dbPlan)
-      if (typeof dbPlan !== "string") return dbPlan
-      if (dbPlan && !kit.dbPlanFlag) return { error: "This copy of semoss-env has no per-database settings; leave the databases on their defaults." }
-      if (dbPlan) args.push("--db-plan", dbPlan)
+    if (input.sharedDb === true) return { error: "Sharing all databases would expose main's security data. Choose individual databases instead." }
+    args.push("--db", "isolated")
+    if (typeof input.redis === "boolean") args.push("--redis", input.redis ? "on" : "off")
+    const dbPlan = dbPlanArg(input.dbPlan)
+    if (typeof dbPlan !== "string") return dbPlan
+    if (dbPlan && !kit.dbPlanFlag) return { error: "This copy of semoss-env has no per-database settings; leave the databases on their defaults." }
+    if (dbPlan) args.push("--db-plan", dbPlan)
+    if (input.noScheduler === true) {
+      if (input.withScheduler === true) return { error: "Conflicting scheduler settings." }
+      if (!kit.syncConfigFlag) return { error: "Update the lanes kit to use --no-scheduler." }
+      args.push("--no-scheduler")
     }
     if (input.withScheduler === true) args.push("--with-scheduler")
   }
@@ -299,11 +320,19 @@ export function agentInstructions(lane: Lane, cli: string): string {
   ]
   if (lane.issue) lines.push(`This lane is for ${lane.issue.pr ? "reviewing pull request" : "GitHub issue"} ${issueName(lane.issue)} (${linkUrl(lane.issue)}).`, "")
   lines.push("## Code", "")
+  if (lane.repos.some((repo) => repo.role === "branch" || repo.role === "build-copy")) {
+    lines.push(
+      lane.checkout === "clone"
+        ? "This lane creates independent Git clones. Their branches are local to each clone."
+        : "This lane creates Git worktrees. Their branches are shared with the main checkouts.",
+      ""
+    )
+  }
   const reviewed = lane.issue?.pr ? lane.repos.find((repo) => repo.name === REPO_NAMES[lane.issue!.repo]) : undefined
   if (reviewed) lines.push(`The pull request's code is checked out here, read-only: ${reviewed.path}. Do not edit it.`, "")
 
   if (mine.length) {
-    lines.push("Edit only in these folders. Each is its own git worktree:", "")
+    lines.push("Edit only in the folders listed below.", "")
     for (const repo of mine)
       lines.push(`- ${repo.name}: ${repo.path} (${repo.branch === "missing" ? "this folder is missing, tell the user" : `branch ${repo.branch}`})`)
     lines.push("")
@@ -351,12 +380,13 @@ export function agentInstructions(lane: Lane, cli: string): string {
       lines.push(`- UI changes show on the lane's server only after its UI is built again. Ask the user to do that (${buildUi}).`)
     lines.push(
       `- Logs: ${lane.dir}/tomcat/logs/semossLog.log and catalina.out`,
-      `- Config and data: ${lane.dir}/runtime (its own RDF_Map.prop and database copies)`,
+      `- Config and data: ${lane.dir}/runtime (its own RDF_Map.prop)`,
       `- Compile checks: use the lane's own build under ${lane.dir}/tomcat/releases/current/WEB-INF, not the main Tomcat.`
     )
     if (lane.db)
       lines.push(lane.dbShared ? `- Database: ${lane.db}, the main server's own. What you change there changes the main server's data.` : `- Database: ${lane.db}, this lane's own copy.`)
-    lines.push(lane.scheduler ? "- Scheduled jobs run in this lane." : "- Scheduled jobs are off in this lane.")
+    if (lane.sharedSchemas?.length) lines.push(`- This lane writes directly to main's shared schemas (${lane.sharedSchemas.join(", ")}).`)
+    lines.push(lane.scheduler ? "- Scheduling is enabled. Jobs can send email or call external services." : "- Scheduled jobs are off in this lane.")
   }
   return lines.join("\n") + "\n"
 }
@@ -512,4 +542,29 @@ export function reviewPrompt(pr: Pull, instructions?: string): string {
     body.length > PROMPT_BODY_LIMIT ? `${body.slice(0, PROMPT_BODY_LIMIT)}\n[cut here; the rest is on GitHub]` : body,
     "</pull-request>",
   ].join("\n") + "\n"
+}
+
+// ---- A lane's changes against dev ----
+
+// What a lane's checkouts are compared with: semoss-env's own default for --from.
+export const DEV_REF = "origin/dev"
+
+/** One file a checkout changed since it left dev. No counts for a binary file, or for one git does not track yet. */
+export type FileChange = { path: string; added: number | null; deleted: number | null; untracked: boolean }
+/** `base`: the commit where the checkout left dev. `more`: changed files that `files` leaves out. */
+export type RepoChanges = { base: string; files: FileChange[]; more: number }
+export type FileDiff = { text: string; cut: boolean }
+
+export type DiffLine = { kind: "meta" | "hunk" | "add" | "del" | "same"; text: string }
+/** A unified diff line by line. What comes before a file's first @@ is its header, whatever it starts with. */
+export function diffLines(patch: string): DiffLine[] {
+  const lines = patch.split("\n")
+  if (lines[lines.length - 1] === "") lines.pop()
+  let inHunk = false
+  return lines.map((text): DiffLine => {
+    if (text.startsWith("diff --git ")) inHunk = false
+    else if (text.startsWith("@@")) inHunk = true
+    const kind = !inHunk || text[0] === "\\" ? "meta" : text.startsWith("@@") ? "hunk" : text[0] === "+" ? "add" : text[0] === "-" ? "del" : "same"
+    return { kind, text }
+  })
 }

@@ -15,7 +15,7 @@ Redis and ports, without touching the main checkouts or the main server on :9090
   - Pages: `app/page.tsx` (board), `app/lanes/[task]`, `app/issues`, `app/reviews`, `app/logs`, `app/new`, `app/setup`. The layout
     wraps them in `LanesProvider` (one shared state poll) and `AppShell` (sidebar, port strip, notices).
   - `app/api/*/route.ts`: `launch` (what is installed, the saved choice, start an agent), `state`, `refs`, `logs/[task]`, `logs/[task]/search`,
-    `logs/[task]/around`, `db-plan`, `issues`, `issues/[repo]/[number]`, `pulls`,
+    `logs/[task]/around`, `changes/[task]/[repo]`, `db-plan`, `issues`, `issues/[repo]/[number]`, `pulls`,
     `pulls/[repo]/[number]` (reads) and `jobs` (the only write).
   - `lib/lanes/logic.ts`: pure rules (names, ports, the exact command line for each request: `planJob`). Tested.
   - `lib/lanes/jobs.ts` + `job-runner.mjs`: a job is started detached and writes to files in `<lanes root>/ui-jobs`,
@@ -27,7 +27,7 @@ Redis and ports, without touching the main checkouts or the main server on :9090
 
 ## Rules
 
-- The page only runs `semoss-env` and the two setup scripts (plus read-only `gh issue/pr list/view`), and, when the user
+- The page only runs `semoss-env` and the two setup scripts (plus read-only `git` and `gh issue/pr list/view`), and, when the user
   clicks Start agent, the one terminal or app launcher they chose (`planLaunch` in `lib/lanes/launch.ts`: `open`, `osascript` with a fixed Ghostty script, `hc`,
   `codex app`, `pbcopy`). It never starts, stops or changes the main server on :9090, and the only files it writes are
   `<lanes root>/ui-jobs`, `agent-instructions`, `ui-issues`, `agent-launch` and `ui-prefs.json`.

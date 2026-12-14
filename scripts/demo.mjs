@@ -32,6 +32,11 @@ BASE_MONOLITH = WORKSPACE / "Monolith"
 BASE_SEMOSSWEB = TOMCAT_HOME / "webapps" / "SemossWeb"
 MS_HOST = "demo-host.local"
     p_new.add_argument("--branch")
+    p_new.add_argument("--checkout")
+    p_new.add_argument("--pr")
+    p_new.add_argument("--db-plan")
+    p_new.add_argument("--no-scheduler")
+    p_sync = sub.add_parser("sync-config")
     p_uib = sub.add_parser("ui-build")
 HEADER
 exec "${process.execPath}" "${standIn}" "${root}" "$@"
@@ -45,6 +50,7 @@ write(
 )
 json(path.join(root, "demo-state.json"), {
   mainUp: true,
+  mainConfig: { redis: true, withScheduler: true },
   running: {},
   git: {},
   refs: ["dev", "main", "feature/model-router", "origin/dev", "origin/main", "origin/release-4.2", "origin/broken-build"],
@@ -68,11 +74,11 @@ function seed(lane, action, title, minutesAgo, commands) {
   write(path.join(root, `ui-jobs/${id}.log`), log)
   json(path.join(root, `ui-jobs/${id}.exit`), { exitCode, endedAt })
 }
-const create = (task, ...options) => ["new", task, "--mode", "full", "--from", "origin/dev", "--db", "isolated", "--redis", "on", ...options]
+const create = (task, ...options) => ["new", task, "--mode", "full", "--from", "origin/dev", "--db", "isolated", ...options]
 seed("collab-inbox", "new", "Create and start collab-inbox", 3 * 24 * 60, [create("collab-inbox", "--repos", "semoss,web", "--fetch"), ["up", "collab-inbox"]])
-seed("router-fix", "down", "Stop router-fix", 26 * 60, [create("router-fix", "--repos", "semoss", "--branch", "fix/model-router-fallback"), ["up", "router-fix"], ["down", "router-fix"]])
+seed("router-fix", "down", "Stop router-fix", 26 * 60, [create("router-fix", "--repos", "semoss", "--branch", "fix/model-router-fallback", "--checkout", "clone"), ["up", "router-fix"], ["down", "router-fix"]])
 seed("ui-polish", "new", "Create ui-polish", 5 * 60, [["new", "ui-polish", "--mode", "ui-only", "--from", "origin/dev", "--repos", "web"]])
-seed("half-made", "new", "Create and start half-made", 40, [["new", "half-made", "--mode", "full", "--from", "origin/broken-build", "--repos", "semoss", "--db", "isolated", "--redis", "on"]])
+seed("half-made", "new", "Create and start half-made", 40, [["new", "half-made", "--mode", "full", "--from", "origin/broken-build", "--repos", "semoss", "--db", "isolated"]])
 const state = JSON.parse(fs.readFileSync(path.join(root, "demo-state.json"), "utf8"))
 state.git[path.join(root, "envs/collab-inbox/src/Semoss")].dirty = true
 json(path.join(root, "demo-state.json"), state)

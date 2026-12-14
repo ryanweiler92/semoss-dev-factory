@@ -1,17 +1,20 @@
 // Stand-in for semoss-env, used only by `pnpm demo` (scripts/demo.mjs wires it in as .demo/lanes/bin/semoss-env).
 // It prints what the real tool prints and keeps each lane's env.json plus demo-state.json up to date.
 // No git, no Postgres, no Tomcat: nothing outside the .demo folder is read or changed.
-// Usage: node demo-semoss-env.mjs <lanes root> <command> <lane> [options]
+// Usage: node demo-semoss-env.mjs <lanes root> <command> [lane] [options]
 import fs from "node:fs"
 import path from "node:path"
 
-const [root, command, task = "", ...rest] = process.argv.slice(2)
+import { DB_SETTINGS, dbSettingsFor } from "../lib/lanes/logic.ts"
+
+const [root, command, ...rest] = process.argv.slice(2)
+const task = command === "db-plan" ? "" : rest.shift() ?? ""
 const die = (message) => {
   console.error(`ERROR: ${message}`)
   process.exit(1)
 }
 if (path.basename(path.dirname(root ?? "")) !== ".demo") die("The demo stand-in only runs inside a .demo folder.")
-if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(task)) die("Task name must match ^[a-z0-9][a-z0-9_-]{0,31}$ (lowercase letters, digits, '-' or '_').")
+if (command !== "db-plan" && !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(task)) die("Task name must match ^[a-z0-9][a-z0-9_-]{0,31}$ (lowercase letters, digits, '-' or '_').")
 
 // DEMO_FAST=1 (the seeding in demo.mjs) skips the waits.
 const pause = (ms) => (process.env.DEMO_FAST === "1" ? null : new Promise((done) => setTimeout(done, ms)))
@@ -129,62 +132,117 @@ const fullLane = () => {
   return meta
 }
 
+function applyConfig(meta) {
+  const { mainConfig = { redis: true, withScheduler: true } } = readState()
+  meta.redisMode ??= meta.redis === false ? "off" : "inherit"
+  meta.schedulerMode ??= meta.withScheduler ? "on" : "inherit"
+  meta.redis = meta.redisMode === "inherit" ? mainConfig.redis : meta.redisMode === "on"
+  meta.withScheduler = meta.schedulerMode === "inherit" ? mainConfig.withScheduler : meta.schedulerMode === "on"
+  console.log(`Redis ${meta.redis ? "on" : "off"}, scheduler ${meta.withScheduler ? "on" : "off"}.`)
+}
+
+// Representative engine settings and Postgres sizes in MB. H2 files have no size estimate.
+const databases = [
+  ["security", "pg", "fresh_copy", 16],
+  ["modellogs", "pg", "no_chats", 75],
+  ["auditlogs", "pg", "empty", 31],
+  ["themes", "h2", "fresh_copy"],
+  ["collaboration", "pg", "snapshot_copy", 24],
+  ["scheduler", "h2", "empty"],
+]
+
+function dbReport(stored) {
+  const errors = []
+  const warnings = []
+  const overrides = Object.fromEntries(value("--db-plan", "").split(/[,\s]+/).filter(Boolean).map((entry) => entry.split(":")))
+  const plan = { ...stored, ...overrides }
+  const rows = databases.map(([database, kind, fallback, mb]) => {
+    const setting = plan[database] ?? fallback
+    if (!dbSettingsFor({ database, kind }).includes(setting)) errors.push(`${database} does not support ${setting}.`)
+    else if (setting === "shared") warnings.push(`Changes to ${database} in this lane write to main.`)
+    else if (database === "scheduler" && setting !== "empty") warnings.push("Copied jobs can run again at startup and contact external services.")
+    else if (database === "security" && setting === "empty") warnings.push("Create an admin in this lane to log in.")
+    else if (database === "modellogs" && ["snapshot_copy", "fresh_copy"].includes(setting) && !has("--with-rooms")) warnings.push("Chat rows are copied without room folders.")
+    const copyBytes = kind === "h2" ? null : ["empty", "shared"].includes(setting) ? 0 : (setting === "no_chats" ? 8 : mb) * 1e6
+    return { database, kind, setting, engines: 1, copyBytes }
+  })
+  const defaults = databases.map(([database, , setting]) => `${database}:${setting}`).join(" ")
+  return { rows, warnings, errors, settings: DB_SETTINGS, default: defaults }
+}
+
+function databaseSettings(stored) {
+  const { rows, errors, warnings } = dbReport(stored)
+  if (errors.length) die(errors.join(" "))
+  for (const warning of warnings) console.log(`WARNING: ${warning}`)
+  const dbPlan = Object.fromEntries(rows.map(({ database, setting }) => [database, setting]))
+  return { dbPlan, dbMode: Object.values(dbPlan).includes("shared") ? "mixed" : "isolated" }
+}
+
 const commands = {
+  "db-plan": () => console.log(JSON.stringify(dbReport())),
+
   async new() {
     if (fs.existsSync(dir)) die(`Lane '${task}' already exists at ${dir}`)
     const full = value("--mode", "full") === "full"
+    const checkout = value("--checkout", "worktree")
+    if (checkout !== "worktree" && checkout !== "clone") die("Unknown checkout type.")
     const from = value("--from", "origin/dev")
     const asked = value("--repos", "").split(",").filter(Boolean)
     const pr = value("--pr", "")
     const branch = value("--branch", `lane/${task}`)
-    const isolated = full && value("--db", "isolated") === "isolated"
+    if (value("--db", "isolated") !== "isolated") die("The security database cannot be shared with main.")
+    if (has("--with-scheduler") && has("--no-scheduler")) die("Conflicting scheduler settings.")
+    const db = full ? databaseSettings() : { dbPlan: null, dbMode: "isolated" }
     if (has("--fetch")) await say("Fetching origin in Semoss...", 1200)
     if (!readState().refs.includes(from)) die(`Git ref '${from}' not found in Monolith.`)
     if (pr && asked.length !== 1) die("--pr needs exactly one repo in --repos (the repo the pull request is in), e.g. --repos monolith --pr 123.")
-    if (asked.length && !pr && readState().refs.includes(branch)) die(`Branch '${branch}' already exists in Semoss. Delete it or choose a different task or branch name.`)
+    const sharedBranch = checkout === "worktree" && asked.length > 0 && !pr
+    if (sharedBranch && readState().refs.includes(branch)) die(`Branch '${branch}' already exists in Semoss. Choose a different branch name or use a full clone.`)
     const slot = full ? freeSlot() : null
     if (full && !slot) die("No free side slot available (1..3). Park a running lane with `semoss-env down <task>` first.")
 
     const repos = {}
     const git = {}
     for (const [key, name] of [["semoss", "Semoss"], ["monolith", "Monolith"], ["web", "SemossWeb"]]) {
-      const worktree = path.join(dir, "src", name)
+      const folder = path.join(dir, "src", name)
       if (asked.includes(key) && pr) {
-        await say(`Creating detached ${name} worktree at pull request #${pr} head (${worktree})...`)
-        repos[name] = { path: worktree, managed: true, branchCreated: null, pr: Number(pr) }
-        git[worktree] = { branch: "detached@c4ed3dc", dirty: false }
+        await say(`Creating detached ${name} ${checkout} at pull request #${pr} head (${folder})...`)
+        repos[name] = { path: folder, managed: true, branchCreated: null, pr: Number(pr) }
+        git[folder] = { branch: "detached@c4ed3dc", dirty: false }
       } else if (asked.includes(key)) {
-        await say(`Creating ${name} worktree (${branch}) at ${worktree} from ${from}...`)
-        repos[name] = { path: worktree, managed: true, branchCreated: branch }
-        git[worktree] = { branch, dirty: false }
+        await say(`Creating ${name} ${checkout} (${branch}) at ${folder} from ${from}...`)
+        repos[name] = { path: folder, managed: true, branchCreated: branch }
+        git[folder] = { branch, dirty: false }
       } else if (full && key !== "web") {
-        await say(`Creating detached ${name} build worktree at ${worktree} from ${from} (keeps primary Eclipse checkout untouched)...`)
-        repos[name] = { path: worktree, managed: true, branchCreated: null }
-        git[worktree] = { branch: "detached@4f2a91c", dirty: false }
+        await say(`Creating detached ${name} build ${checkout} at ${folder} from ${from} (keeps primary Eclipse checkout untouched)...`)
+        repos[name] = { path: folder, managed: true, branchCreated: null }
+        git[folder] = { branch: "detached@4f2a91c", dirty: false }
       } else {
         repos[name] = { path: key === "web" ? mainWeb : path.join(workspace, name), managed: false, branchCreated: null }
       }
-      if (repos[name].managed) fs.mkdirSync(worktree, { recursive: true })
+      if (repos[name].managed) fs.mkdirSync(folder, { recursive: true })
     }
     const meta = {
       task,
       mode: full ? "full" : "ui-only",
+      checkout,
       provisioned: false,
       slot,
-      dbMode: value("--db", "isolated"),
+      ...db,
       dbOwned: false,
-      postgresDb: isolated ? `semoss_${task.replace(/-/g, "_")}` : "postgres",
-      redis: value("--redis", "on") === "on",
-      withScheduler: has("--with-scheduler"),
+      postgresDb: full ? `semoss_${task.replace(/-/g, "_")}` : "postgres",
+      redisMode: value("--redis", "inherit"),
+      schedulerMode: has("--no-scheduler") ? "off" : has("--with-scheduler") ? "on" : "inherit",
       useStagedOverlay: false,
       createdAt: new Date(Number(process.env.DEMO_NOW) || Date.now()).toISOString(),
       repos,
       deployedBuild: {},
     }
+    if (full) applyConfig(meta)
     writeMeta(meta)
     changeState((state) => {
       Object.assign(state.git, git)
-      if (asked.length && !pr) state.refs.push(branch)
+      if (sharedBranch) state.refs.push(branch)
     })
 
     if (!full) {
@@ -195,14 +253,10 @@ const commands = {
       return
     }
     await say(`APFS-cloned runtime home in 1.9s (path rewrite: 0.4s, 18 config files; rooms=${has("--with-rooms") ? "copied" : "empty"}).`, 1200)
-    if (isolated) {
-      await say(`Cloning Postgres DB '${meta.postgresDb}' from 'semoss_template'...`, 1800)
-      await say(`Postgres DB '${meta.postgresDb}' ready in 2.3s.`)
-      meta.dbOwned = true
-      writeMeta(meta)
-    } else {
-      console.log("WARNING: --db shared connects this lane to primary Postgres DB 'postgres' (read/write, including startup cleanup).")
-    }
+    await say(`Preparing Postgres DB '${meta.postgresDb}' from the database plan...`, 1800)
+    await say(`Postgres DB '${meta.postgresDb}' ready in 2.3s.`)
+    meta.dbOwned = true
+    writeMeta(meta)
     await build(from === "origin/broken-build")
     fs.mkdirSync(path.join(tomcat, "conf/Catalina/localhost"), { recursive: true })
     fs.writeFileSync(path.join(tomcat, "conf/Catalina/localhost/SemossWeb.xml"), `<Context docBase="${mainWeb}"\n         path="/SemossWeb"\n         reloadable="false"/>\n`)
@@ -217,7 +271,7 @@ const commands = {
     const meta = readMeta()
     if (meta.mode !== "full") return console.log(`Lane '${task}' is ui-only (no backend processes to stop).`)
     await stop()
-    console.log(`Lane '${task}' parked (worktrees, runtime files, and Postgres DB '${meta.postgresDb}' preserved).`)
+    console.log(`Lane '${task}' parked (checkouts, runtime files, and Postgres DB '${meta.postgresDb}' preserved).`)
   },
 
   async reload() {
@@ -235,7 +289,7 @@ const commands = {
   async "ui-build"() {
     const meta = readMeta()
     const web = meta.repos.SemossWeb.path
-    if (web === mainWeb) die(`Lane '${task}' has no SemossWeb worktree of its own (it uses the primary checkout); refusing to build there. Create the lane with \`--repos web\` to build its UI.`)
+    if (web === mainWeb) die(`Lane '${task}' has no SemossWeb checkout of its own (it uses the primary checkout); refusing to build there. Create the lane with \`--repos web\` to build its UI.`)
     const only = value("--package", "")
     await say(`Installing frontend dependencies in ${web}...`, 1200)
     await say(`Building ${only ? `@semoss/${only} and the libraries it uses` : "every SemossWeb package"}...`)
@@ -261,15 +315,38 @@ const commands = {
     else console.log(`Lane '${task}' is not running; it serves this build once it starts (\`semoss-env up ${task}\`).`)
   },
 
+  async "sync-config"() {
+    const meta = fullLane()
+    if (!has("--dry-run") && readState().running[task]) die(`Stop '${task}' before syncing config.`)
+    if (!meta.dbOwned) die("Config sync requires an isolated database.")
+    if (["security", "scheduler"].some((name) => meta.dbPlan?.[name] === "shared")) die("The lane cannot share security or scheduler data with main.")
+    if (!meta.schedulerMode && !meta.withScheduler && meta.dbPlan?.scheduler === "snapshot_copy") meta.legacySchedulerSnapshot = true
+    if (has("--scheduler")) meta.schedulerMode = value("--scheduler")
+    if (has("--redis")) meta.redisMode = value("--redis")
+    applyConfig(meta)
+    if (has("--dry-run")) return console.log("Dry run complete. No files changed.")
+    await say("Backing up managed configuration and refreshing it from main...")
+    writeMeta(meta)
+    console.log(`Lane '${task}' config synced. The lane stays stopped.`)
+  },
+
   async "reset-data"() {
     const meta = readMeta()
     if (meta.mode !== "full") die(`Lane '${task}' is ui-only and has no runtime data.`)
+    if (!meta.dbOwned) die("Data reset requires a lane with its own database.")
+    if (meta.legacySchedulerSnapshot || (!meta.schedulerMode && !meta.withScheduler && meta.dbPlan?.scheduler === "snapshot_copy")) {
+      delete meta.dbPlan.scheduler
+      delete meta.legacySchedulerSnapshot
+    }
+    Object.assign(meta, databaseSettings(meta.dbPlan))
     await stop()
     await say(`APFS-cloned runtime home in 1.7s (path rewrite: 0.4s, 18 config files; rooms=${has("--with-rooms") ? "copied" : "empty"}).`, 1200)
     if (meta.dbOwned) {
-      await say(`Cloning Postgres DB '${meta.postgresDb}' from 'semoss_template'...`, 1800)
+      await say(`Preparing Postgres DB '${meta.postgresDb}' from the database plan...`, 1800)
       await say(`Postgres DB '${meta.postgresDb}' ready in 2.1s.`)
     }
+    applyConfig(meta)
+    writeMeta(meta)
     console.log(`Lane '${task}' data reset complete.`)
   },
 
@@ -278,14 +355,14 @@ const commands = {
     const managed = Object.entries(meta.repos).filter(([, repo]) => repo.managed)
     const dirty = managed.filter(([, repo]) => readState().git[repo.path]?.dirty).map(([name, repo]) => `${name} (${repo.path})`)
     if (dirty.length && !has("--force"))
-      die(`Refusing to remove lane with uncommitted/untracked changes in managed worktrees:\n  - ${dirty.join("\n  - ")}\nCommit/stash them or re-run with \`--force\`.`)
+      die(`Refusing to remove lane with uncommitted/untracked changes in managed checkouts:\n  - ${dirty.join("\n  - ")}\nSave your work elsewhere or re-run with \`--force\`.`)
     if (!has("--yes")) die("The stand-in cannot ask questions; pass --yes.")
     await stop()
     if (meta.dbOwned) await say(`Dropped Postgres DB '${meta.postgresDb}'.`, 900)
     changeState((state) => {
       for (const [, repo] of managed) {
         delete state.git[repo.path]
-        state.refs = state.refs.filter((ref) => ref !== repo.branchCreated)
+        if (meta.checkout !== "clone") state.refs = state.refs.filter((ref) => ref !== repo.branchCreated)
       }
     })
     fs.rmSync(dir, { recursive: true, force: true })

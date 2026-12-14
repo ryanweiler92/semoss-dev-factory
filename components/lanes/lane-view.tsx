@@ -1,6 +1,6 @@
 "use client"
 
-// One lane's own page: its state and controls on top, then tabs for what it is, its agent, its logs and its last command.
+// One lane's own page: its state and controls on top, then tabs for what it is, its agent, its changes against dev, its logs and its last command.
 import { ArrowLeftIcon, ChevronRightIcon, ExternalLinkIcon } from "lucide-react"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
@@ -9,6 +9,7 @@ import * as React from "react"
 import { Command, CopyButton, LaneLine, ago, useNow } from "@/components/lanes/bits"
 import { PromptButton, readJson, useJson } from "@/components/lanes/filters"
 import { JobPanel } from "@/components/lanes/job-output"
+import { LaneChanges } from "@/components/lanes/lane-changes"
 import { LaneControls } from "@/components/lanes/lane-controls"
 import { LaneLogs } from "@/components/lanes/lane-logs"
 import { IssueLine, LaneMark, RepoRow, VERBS, Warning, laneStatus, markText } from "@/components/lanes/lane-parts"
@@ -22,7 +23,7 @@ import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs"
 import { type Issue, type Lane, type Pull, agentInstructions, issuePrompt, reviewPrompt } from "@/lib/lanes/logic"
 import { cn } from "@/lib/utils"
 
-const TABS = ["overview", "agent", "logs", "activity"] as const
+const TABS = ["overview", "agent", "changes", "logs", "activity"] as const
 type Tab = (typeof TABS)[number]
 
 function Back() {
@@ -48,6 +49,12 @@ function Overview({ lane, cli }: { lane: Lane; cli: string }) {
         </h2>
         <GlowCard variant={glowVariant}>
           <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 p-4 text-sm">
+            {lane.repos.some((repo) => repo.role === "branch" || repo.role === "build-copy") && (
+              <>
+                <dt className="text-muted-foreground">Git checkout</dt>
+                <dd>{lane.checkout === "clone" ? "Full clone" : "Worktree"}</dd>
+              </>
+            )}
             {lane.repos
               // a UI-only lane lists the main Semoss and Monolith checkouts, which it never touches
               .filter((repo) => repo.role !== "main" || repo.name === "SemossWeb")
@@ -59,12 +66,18 @@ function Overview({ lane, cli }: { lane: Lane; cli: string }) {
                 <dt className="text-muted-foreground">Database</dt>
                 <dd className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                   <span className="font-mono text-[13px] wrap-anywhere">{lane.db}</span>
-                  {lane.dbShared ? <Warning>the main server&apos;s own database</Warning> : <span>its own copy</span>}
+                  {lane.dbShared ? (
+                    <Warning>the main server&apos;s own database</Warning>
+                  ) : lane.sharedSchemas?.length ? (
+                    <Warning>shares {lane.sharedSchemas.join(", ")} with main</Warning>
+                  ) : (
+                    <span>its own copy</span>
+                  )}
                 </dd>
                 <dt className="text-muted-foreground">Server</dt>
                 <dd className="flex flex-wrap gap-x-3 gap-y-1">
                   <span>{lane.redis ? "own Redis" : "no Redis"}</span>
-                  {lane.scheduler ? <Warning>runs scheduled jobs</Warning> : <span>scheduled jobs off</span>}
+                  {lane.scheduler ? <Warning>scheduler enabled</Warning> : <span>scheduler disabled</span>}
                 </dd>
               </>
             )}
@@ -308,6 +321,7 @@ export function LaneView({ task }: { task: string }) {
         <TabsList>
           <TabsTab value="overview">Overview</TabsTab>
           <TabsTab value="agent">Agent</TabsTab>
+          <TabsTab value="changes">Changes</TabsTab>
           {hasServer && <TabsTab value="logs">Logs</TabsTab>}
           <TabsTab value="activity">
             Activity
@@ -319,6 +333,9 @@ export function LaneView({ task }: { task: string }) {
         </TabsPanel>
         <TabsPanel value="agent">
           <Agent lane={lane} cli={state.cli} />
+        </TabsPanel>
+        <TabsPanel value="changes">
+          <LaneChanges lane={lane} />
         </TabsPanel>
         {hasServer && (
           <TabsPanel value="logs">

@@ -11,7 +11,7 @@ import { DB_SETTING_LABELS, type DbPlanReport, type DbPlanRow, type DbSetting, d
 import { cn } from "@/lib/utils"
 
 // shown first; the rest fold under "Other app databases"
-const MAIN_DBS = ["security", "localmaster", "modellogs", "auditlogs", "themes", "prompt", "notification", "collaboration2", "scheduler", "usertracking"]
+const MAIN_DBS = ["security", "localmaster", "modellogs", "auditlogs", "themes", "prompt", "notification", "collaboration", "collaboration2", "scheduler", "usertracking"]
 
 const size = (row: DbPlanRow) =>
   row.kind === "h2" ? "file" : row.copyBytes === null ? "" : row.copyBytes === 0 ? "0" : `${Math.max(row.copyBytes / 1e6, 0.1).toFixed(1)} MB`

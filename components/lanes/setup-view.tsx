@@ -118,7 +118,7 @@ export function SetupView() {
   const mainUp = state.mainUp && `The main server is running on port ${MAIN_PORT}. Stop it first, so the copy is not taken while it writes.`
   return (
     <div className="flex max-w-4xl flex-col gap-6">
-      <PageHeader title="Setup">Every new lane starts from two copies of the main server. This is also where you choose how agents start.</PageHeader>
+      <PageHeader title="Setup">Prepare lane data and choose how agents start.</PageHeader>
       <SetupRow
         title="Runtime base"
         action="setup-runtime-base"
@@ -129,8 +129,9 @@ export function SetupView() {
         job={runtimeBaseJob}
       >
         {runtimeBase
-          ? `The copy of the main server's files that lanes start from. Made ${ago(runtimeBase, now) || "earlier"}.`
+          ? `Snapshot of main's runtime data, made ${ago(runtimeBase, now) || "earlier"}.`
           : "Not made yet. It is the copy of the main server's files that every new lane starts from, so no lane can be made without it."}
+        {state.syncConfigFlag && " New lanes read current settings from main. To update settings in an existing lane, stop it and choose Sync config."}
       </SetupRow>
       <SetupRow
         title="Template database"
@@ -142,7 +143,7 @@ export function SetupView() {
         {!postgres.ok
           ? `Postgres did not answer: ${postgres.error}`
           : postgres.template
-            ? "Made. New lanes copy their databases from it. Rebuild it when new lanes should start from the main database as it is now."
+            ? "Ready. Rebuild to update the data used for snapshot copies. Fresh copies read directly from main."
             : "Not made yet. Lanes work without it, but each new lane then copies the main database the slow way."}
       </SetupRow>
       <LauncherSetup />

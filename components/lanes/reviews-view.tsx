@@ -9,9 +9,10 @@ import * as React from "react"
 
 import { AgentOption, queueAgent } from "@/components/lanes/auto-start"
 import { ago, sendCommand, useNow } from "@/components/lanes/bits"
+import { CheckoutChoice, preferredCheckout } from "@/components/lanes/checkout-choice"
 import { GithubText, Label, PromptButton, SearchBox, Segmented, readJson, useJson } from "@/components/lanes/filters"
 import { PasteLink, REPO_OPTIONS, refFromKey } from "@/components/lanes/issues-view"
-import { PageHeader } from "@/components/lanes/lane-parts"
+import { PageHeader, SchedulerChoice } from "@/components/lanes/lane-parts"
 import { StartAgent } from "@/components/lanes/launch"
 import { FAST_EASE, GlowCard } from "@/components/lanes/motion-primitives"
 import { useLaneState } from "@/components/lanes/provider"
@@ -20,7 +21,7 @@ import { HoverEffectGroup, HoverEffectItem } from "@/components/ui/card-hover-ef
 import { DottedGlowBackground } from "@/components/ui/dotted-glow-background"
 import { HoverBorderGradient } from "@/components/ui/hover-border-gradient"
 import { LoaderFive, LoaderOne } from "@/components/ui/loader"
-import { GITHUB_REPOS, type Lane, type Pull, type PullFilter, type PullSummary, type RepoKey, issueName, reviewDraft, reviewPrompt, taskError } from "@/lib/lanes/logic"
+import { GITHUB_REPOS, REPO_NAMES, type Lane, type Pull, type PullFilter, type PullSummary, type RepoKey, issueName, reviewDraft, reviewPrompt, taskError } from "@/lib/lanes/logic"
 import { cn } from "@/lib/utils"
 
 const FILTERS: { value: PullFilter; label: string }[] = [
@@ -46,6 +47,8 @@ function ReviewInLane({ pull }: { pull: Pull }) {
   const [busy, setBusy] = React.useState(false)
   const [problem, setProblem] = React.useState<string | null>(null)
   const [thenAgent, setThenAgent] = React.useState(true)
+  const [noScheduler, setNoScheduler] = React.useState(false)
+  const [checkout, setCheckout] = React.useState(() => preferredCheckout(state.checkoutFlag))
   const draft = reviewDraft(pull)
   const blocked = !state.toolFound
     ? "The lane tool was not found."
@@ -62,9 +65,11 @@ function ReviewInLane({ pull }: { pull: Pull }) {
       action: "new",
       task: draft.task,
       mode: draft.mode,
+      checkout,
       repos: [pull.repo],
       from: "origin/dev",
       fetch: true,
+      noScheduler,
       pr: { repo: pull.repo, number: pull.number },
       issue: { repo: pull.repo, number: pull.number, title: pull.title, pr: true },
     })
@@ -76,6 +81,8 @@ function ReviewInLane({ pull }: { pull: Pull }) {
 
   return (
     <>
+      <CheckoutChoice value={checkout} onChange={setCheckout} />
+      {state.syncConfigFlag && draft.mode === "full" && <SchedulerChoice checked={noScheduler} onChange={setNoScheduler} />}
       <HoverBorderGradient type="button" disabled={busy || Boolean(blocked)} onClick={make} title={blocked || undefined}>
         {busy ? <Loader2Icon aria-hidden className="animate-spin" /> : <GitPullRequestArrowIcon aria-hidden />}
         {busy ? "Starting" : "Review in a lane"}
@@ -110,7 +117,9 @@ function PullDetail({ pullKey }: { pullKey: string }) {
   if (error || !pull) return <p role="alert" className="text-sm text-destructive">Could not read {issueName(ref)}. {error}</p>
   // a lane that already has this branch checked out can be used to try the change
   const made = reviewLane(state.lanes, pull)
-  const lane = state.lanes.find((other) => other !== made && !other.issue?.pr && other.repos.some((repo) => repo.branch === pull.head && repo.role !== "main"))
+  const lane = state.lanes.find((other) =>
+    other !== made && !other.issue?.pr && other.repos.some((repo) => repo.name === REPO_NAMES[pull.repo] && repo.branch === pull.head && repo.role !== "main")
+  )
   return (
     <motion.article
       initial={{ opacity: 0, y: 6 }}
@@ -162,7 +171,7 @@ function PullDetail({ pullKey }: { pullKey: string }) {
         </Button>
         {lane && (
           <Button variant="outline" nativeButton={false} render={<Link href={`/lanes/${lane.task}`} />}>
-            Lane {lane.task} has this branch
+            Lane {lane.task} uses this branch name
           </Button>
         )}
       </div>

@@ -1,7 +1,7 @@
 "use client"
 
-// Start, reload, stop and the rest for one lane, with the two questions asked before a removal or a reset.
-import { AppWindowIcon, EllipsisIcon, HammerIcon, PlayIcon, RefreshCwIcon, RotateCcwIcon, SquareIcon, Trash2Icon } from "lucide-react"
+// Start, reload, stop and the rest for one lane.
+import { AppWindowIcon, EllipsisIcon, HammerIcon, PlayIcon, RefreshCwIcon, RotateCcwIcon, Settings2Icon, SquareIcon, Trash2Icon } from "lucide-react"
 import * as React from "react"
 
 import { sendCommand } from "@/components/lanes/bits"
@@ -22,11 +22,13 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem,
 import { StatefulButton } from "@/components/ui/stateful-button"
 import { type Lane, WEB_PACKAGES } from "@/lib/lanes/logic"
 
+type Confirmation = "rm" | "reset-data" | "sync-config"
+
 export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean }) {
-  const { refresh } = useLanes()
+  const { state, refresh } = useLanes()
   const [sending, setSending] = React.useState<string | null>(null)
   const [error, setError] = React.useState<string | null>(null)
-  const [asking, setAsking] = React.useState<"rm" | "reset-data" | null>(null)
+  const [asking, setAsking] = React.useState<Confirmation | null>(null)
   const [force, setForce] = React.useState(false)
 
   const full = lane.mode === "full"
@@ -36,13 +38,15 @@ export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean 
   const canStop = lane.state === "ready" || lane.state === "starting" || lane.state === "unknown"
   // semoss-env refuses to remove these unless it is told to throw the changes away
   const dirty = lane.repos.filter((repo) => repo.dirty && (repo.role === "branch" || repo.role === "build-copy"))
-  const branches = [...new Set(lane.repos.filter((repo) => repo.role === "branch").map((repo) => repo.branch))]
+  const branches = [...new Set(lane.repos.flatMap((repo) => (repo.role === "branch" && repo.branchCreated ? [repo.branchCreated] : [])))]
   const ownDb = full && !lane.dbShared && lane.db !== ""
+  const syncSupported = state?.syncConfigFlag && ownDb
+  const canSync = syncSupported && lane.state === "stopped" && !locked
   // a build in the main checkout would change the main server's UI, so only a lane with its own SemossWeb folder gets one
   const ownWeb = lane.repos.some((repo) => repo.name === "SemossWeb" && repo.role !== "main")
   const size = compact ? "sm" : "default"
 
-  function ask(what: "rm" | "reset-data") {
+  function ask(what: Confirmation) {
     setForce(false)
     setAsking(what)
   }
@@ -118,7 +122,13 @@ export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean 
                     <HammerIcon />
                     Rebuild in full
                   </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => ask("reset-data")}>
+                  {syncSupported && (
+                    <DropdownMenuItem disabled={!canSync} onClick={() => ask("sync-config")}>
+                      <Settings2Icon />
+                      {canSync ? "Sync config..." : "Sync config (stop first)"}
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem disabled={state?.syncConfigFlag && !ownDb} onClick={() => ask("reset-data")}>
                     <RotateCcwIcon />
                     Reset data...
                   </DropdownMenuItem>
@@ -180,11 +190,17 @@ export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean 
                 Its database <span className="font-mono text-[13px] wrap-anywhere">{lane.db}</span> is deleted.
               </li>
             )}
-            {branches.map((branch) => (
-              <li key={branch}>
-                The branch <span className="font-mono text-[13px] wrap-anywhere">{branch}</span> is deleted too, unless it holds work that is not merged yet. Then it stays.
+            {lane.checkout === "clone" ? (
+              <li>
+                The lane&apos;s full clones and their local branches are deleted. Unpushed commits or stashes block removal. Branches in your other folders stay intact.
               </li>
-            ))}
+            ) : (
+              branches.map((branch) => (
+                <li key={branch}>
+                  Git removes the lane branch <span className="font-mono text-[13px] wrap-anywhere">{branch}</span> if it is merged and free.
+                </li>
+              ))
+            )}
           </ul>
           {dirty.length > 0 && (
             <label className="flex items-start gap-3 rounded-lg border border-destructive/50 p-3 text-sm leading-relaxed">
@@ -206,17 +222,39 @@ export function LaneControls({ lane, compact }: { lane: Lane; compact?: boolean 
         </AlertDialogContent>
       </AlertDialog>
 
+      <AlertDialog open={asking === "sync-config"} onOpenChange={(open) => !open && setAsking(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Sync config for {lane.task} from main?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The kit backs up and replaces managed configuration files, including local edits. It keeps your code, database, lane data and explicit scheduler and Redis choices.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <p className="text-sm leading-relaxed text-pretty">
+            The lane stays stopped. Check existing jobs before you start it. If scheduling becomes active, queued jobs can send emails or call external services again.
+          </p>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={!canSync} onClick={() => run("sync-config")}>
+              Sync config
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <AlertDialog open={asking === "reset-data"} onOpenChange={(open) => !open && setAsking(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Reset the data of {lane.task}?</AlertDialogTitle>
             <AlertDialogDescription>
-              The lane is stopped, then its files{ownDb && " and its database"} are replaced with a fresh copy of the main server&apos;s. Everything made inside
-              this lane&apos;s SEMOSS since then is lost: projects, chats, settings.
+              The kit stops the lane and replaces its runtime files{ownDb && " and its database"} using the runtime snapshot and database plan.
+              {syncSupported && " It also refreshes settings from main, including scheduling."}
+              You lose projects, chats and settings made in this lane.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <p className="text-sm leading-relaxed text-pretty">
             Your code and branches are not touched. The lane stays stopped until you start it again.
+            {syncSupported && " To keep your data and update settings only, use Sync config."}
             {lane.dbShared && " Its database is the main server's own, and that is left as it is."}
           </p>
           <AlertDialogFooter>

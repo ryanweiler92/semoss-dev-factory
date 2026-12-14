@@ -24,7 +24,17 @@ export function kit() {
   } catch {}
   const { constants, configError } = source.includes('add_parser("config"') ? askTool() : { constants: cliConstants(source), configError: "" }
   const has = (text: string) => source.includes(text)
-  return { found: source !== "", branchFlag: has('"--branch"'), dbPlanFlag: has('"--db-plan"'), prFlag: has('"--pr"'), uiBuildFlag: has('add_parser("ui-build"'), constants, configError }
+  return {
+    found: source !== "",
+    branchFlag: has('"--branch"'),
+    checkoutFlag: has('"--checkout"'),
+    dbPlanFlag: has('"--db-plan"'),
+    prFlag: has('"--pr"'),
+    uiBuildFlag: has('add_parser("ui-build"'),
+    syncConfigFlag: has('add_parser("sync-config"'),
+    constants,
+    configError,
+  }
 }
 
 // Kits from this repo read lanes.env, so ask them; cached until the tool or lanes.env changes.

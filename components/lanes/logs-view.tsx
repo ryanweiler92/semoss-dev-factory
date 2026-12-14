@@ -18,7 +18,7 @@ const labelOf = (task: string) => (task === MAIN ? "Main server" : task)
 
 /** The main server dressed as a lane, for the log views, which only need its name and whether it is running. */
 const mainLane = (state: ControllerState): Lane => ({
-  task: MAIN, mode: "full", state: state.mainUp ? "ready" : "stopped", slot: null, db: "", dbShared: true, redis: false, scheduler: false, createdAt: "", dir: "",
+  task: MAIN, mode: "full", checkout: "worktree", state: state.mainUp ? "ready" : "stopped", slot: null, db: "", dbShared: true, redis: false, scheduler: false, createdAt: "", dir: "",
   repos: [], links: [], servesMainWeb: false, job: null, instructions: null, issue: null,
 })
 

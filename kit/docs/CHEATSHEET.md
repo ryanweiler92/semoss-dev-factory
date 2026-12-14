@@ -20,22 +20,25 @@ semoss-env status
 
 # --- Choose the lightest mode for your task ---
 
+# Worktrees are the default. Add --checkout clone to keep branches independent of your main folder.
+semoss-env new isolated-code --mode ui-only --repos web --checkout clone
+
 # 1. UI-only branch (0 extra JVMs, ~0.5 GB RAM) — points Vite at :9090 or any verified running lane
 semoss-env new ui-tweak --mode ui-only --repos web
-# First time only in a fresh SemossWeb worktree: install scoped deps with pnpm 12.18
+# Install scoped deps with pnpm 12.18 in a fresh SemossWeb checkout
 cd $WS/.lanes/envs/ui-tweak/src/SemossWeb
 sh ~/Library/pnpm/.tools/pnpm/12.18.0/bin/pnpm install --frozen-lockfile --filter "@semoss/collaboration..." --filter "@semoss/client..."
 semoss-env ui ui-tweak --package collaboration --backend 0
 
-# 2. Full-stack / backend branch (recommended default: isolated Postgres DB cloned from semoss_template)
-# Any backend repo you omit gets its own detached worktree so primary Eclipse target/classes is NEVER touched.
+# 2. Full-stack / backend branch with live settings and its own database plan
+# Each omitted backend repo gets its own detached checkout so primary Eclipse target/classes is NEVER touched.
 # Tip: pass --fetch --no-build when creating a lane before coding (skips building unmodified origin/dev until first `up`/`reload`).
 semoss-env new my-feat --fetch --no-build --repos semoss --db isolated
 # ...make your edits inside .lanes/envs/my-feat/src/Semoss...
 semoss-env up my-feat
 
 # 3. Attach an existing worktree (never pass primary workspace/Semoss or workspace/Monolith)
-# Use --db isolated for full safety; --db shared gives READ/WRITE access to primary `postgres` DB (including startup cleanup).
+# Global --db shared is refused. Never share security or scheduler with main.
 semoss-env new api-fix --semoss $WS/.worktrees/Semoss-sandbox-date-tags --db isolated
 semoss-env up api-fix
 
@@ -52,19 +55,27 @@ semoss-env reload my-feat --full      # force clean full WAR rebuild
 semoss-env ui my-feat --package client --backend my-feat
 
 # Build the lane's own SemossWeb (pnpm install --frozen-lockfile, then pnpm run build) so its static URLs serve the lane's UI.
-# Needs a SemossWeb worktree in the lane (--repos web); the primary checkout is refused. The first build restarts a running
+# Needs a SemossWeb checkout in the lane (--repos web). The primary checkout is refused. The first build restarts a running
 # lane once (its Tomcat was serving the primary build); later builds are live without a restart.
 semoss-env ui-build my-feat
 semoss-env ui-build my-feat --package collaboration   # one app and the libraries it uses: client | collaboration | playground
 
-# Park a lane (0 MB RAM; keeps worktrees, runtime files, and Postgres DB intact) & resume later
+# Park a lane (keeps checkouts, runtime files, and Postgres DB intact) and resume later
 semoss-env down my-feat
 semoss-env up my-feat
 
-# Reset test data cleanly from runtime-base + semoss_template
+# Preview current settings without writing. Apply while stopped. No code or data reset.
+semoss-env sync-config my-feat --dry-run
+semoss-env down my-feat
+semoss-env sync-config my-feat
+# Existing jobs can run at startup. Review them before starting, or use sync-config my-feat --scheduler off.
+semoss-env up my-feat
+
+# Replace test data from the database plan and runtime snapshot. This discards lane data.
 semoss-env reset-data my-feat
 
-# Tear down completely (refuses if managed worktrees have uncommitted work unless --force; drops only lane-owned DBs)
+# Push work from clones first. Unpushed commits, stashes and linked worktrees block clone removal even with --force.
+# Tear down completely (refuses uncommitted changes unless --force and drops only lane-owned DBs)
 semoss-env rm my-feat
 ```
 
@@ -90,7 +101,8 @@ Microsoft Entra ID redirect URIs for `https://<SSO_HOST>:<https-port>/Monolith/a
 - **Collaboration (MS SSO):** `https://<SSO_HOST>:<https-port>/SemossWeb/packages/collaboration/dist/#/login`
 - **Deployed build stamp:** `http://localhost:<http-port>/Monolith/env-stamp.json`
 
-*(Note: side lanes set `SCHEDULER_FORCE_DISABLE true` by default so copied Quartz jobs don't fire; pass `--with-scheduler` to `new` if a task specifically tests scheduled jobs.)*
+Scheduling and Redis follow main. `new --no-scheduler` disables Teamwork routines too. The scheduler store
+starts empty by default. Copying it can duplicate jobs and send real email. See [configuration and sync](../README.md#sync-an-existing-lane).
 
 ---
 

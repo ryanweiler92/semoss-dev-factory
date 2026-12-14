@@ -10,6 +10,29 @@ main server on :9090. The only files it writes are its own, all in the lanes fol
 in `ui-jobs`, the lanes' agent instructions in `agent-instructions`, which issue (or pull request) a lane was made for in `ui-issues`,
 the prompt and launcher script of each agent it starts in `agent-launch`, and your agent and terminal choice in `ui-prefs.json`.
 
+**Configuration.** Full lanes read main's current settings when you create them, including scheduler and Redis
+feature flags. **Disable scheduled jobs in this lane** also disables Teamwork routines. The default scheduler
+database starts empty to avoid running main's jobs twice. In **Database and Redis**, copying scheduler data can
+cause jobs to run as soon as the lane starts. Other integrations can still contact real services.
+
+To refresh an existing full lane, choose **Stop**, then **More actions > Sync config**. The kit backs up the
+configuration it replaces and leaves the lane stopped. It keeps code, databases, Redis data and existing jobs.
+**Review those jobs before starting**, especially on older lanes where scheduling used to be disabled.
+**Reset data** replaces the lane's data. See [what sync changes and how to preview it](kit/README.md#sync-an-existing-lane).
+
+**Git checkout.** Choose **Worktree** or **Full clone** when creating a lane from New lane, Issues or Reviews.
+The first choice is Worktree. The browser remembers your last selection. Existing lanes keep their own setting,
+shown on the board and in **Overview**.
+
+- **Worktree** saves disk space by sharing Git history and local branches. Git lets one folder at a time use a branch.
+- **Full clone** copies the history locally and keeps branches separate. Your main checkout can stay on the same
+  branch name. The lane starts at **Start from** even when the name matches an existing branch. To pick up a local
+  branch's commits, use that branch as the start point. Uncommitted edits stay in their original folder.
+
+For a full clone, open the lane's repo folder in both GitHub Desktop and VS Code. Copy its path from **Overview**.
+Push work you want to keep before removing the lane. Removal checks for unpushed commits and stashes.
+If you only need to free a port, **Stop** keeps all the code and data.
+
 **Issues.** Open issues of SEMOSS/Semoss, SEMOSS/Monolith and SEMOSS/semoss-ui (or paste a link). **Make a lane for
 it** fills in the new-lane form: lane `semoss-123`, branch `fix-123-<title>` (`feat-` unless the issue looks like a
 bug) from `origin/dev`, with the issue's repo ticked. The lane's **Agent** tab then has **Copy issue prompt**: the
@@ -46,6 +69,9 @@ Then open http://localhost:3000. The server listens on this Mac only (127.0.0.1)
 - **Build UI** (a lane's `...` menu, when the lane has its own SemossWeb folder) runs `pnpm run build` there, or one
   app with **Only client / collaboration / playground**, so the lane's pages show its own UI instead of the main
   server's. The first build restarts a running lane once; later builds show up on a browser reload.
+- **Changes** on a lane's page lists what each of its checkouts changed since it left `origin/dev` (as this Mac last
+  fetched it): its commits, edits that are not committed, and new files that are not added yet. Click a file for its
+  diff; **Refresh** asks git again. Git only reads there, so nothing in the checkout changes.
 - **Show logs** on a lane follows its server's own log files (`<lane>/tomcat/logs`: `catalina.out`,
   `semossLog.log`, today's access log and Tomcat log; plus its Redis log). A log opens at its end
   (the last 256 KB) and is read on once a second while the tab is in view. Tint and toggles by level,
@@ -94,6 +120,7 @@ pnpm typecheck
 - `lib/lanes/jobs.ts`, `job-runner.mjs`: running commands and keeping their output.
 - `lib/lanes/launch.ts`: which agent opens where, and the exact commands for each pair. Tested. `launcher.ts`: what is installed,
   the saved choice, running the commands (`/api/launch`).
+- `lib/lanes/changes.ts`: what a checkout changed since it left dev, asked of git (`/api/changes/<lane>/<repo>`). Tested.
 - `lib/lanes/logs.ts`: a lane's log files, read from a byte offset (`/api/logs/<lane>`).
 - `lib/lanes/log-entries.ts`: how a log line is read (level, time, stack-trace lines belong to the entry above).
   `log-search.ts`: searching all of a lane's log files for whole entries (`/api/logs/<lane>/search`, `/around`). Tested.
@@ -101,7 +128,7 @@ pnpm typecheck
   is `agentInstructions` in `logic.ts`. Tested.
 - `lib/lanes/state.ts`: the page's picture of the lanes. `lib/lanes/guard.ts`: only this Mac's own
   pages may call the API.
-- Pages (`app/`): `/` the board, `/lanes/<lane>` one lane (tabs: overview, agent, logs, last command), `/issues`,
+- Pages (`app/`): `/` the board, `/lanes/<lane>` one lane (tabs: overview, agent, changes, logs, last command), `/issues`,
   `/reviews`, `/logs` (search the logs of several lanes), `/new` (`?issue=semoss-123` fills it in from an issue), `/setup`.
 - `components/lanes/`: `shell.tsx` (sidebar and the port strip), `provider.tsx` (the one state poll every page shares),
   one `*-view.tsx` or `board.tsx` per page. `components/ui/`: shadcn-style parts, written by hand because the

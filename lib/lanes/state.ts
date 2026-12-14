@@ -10,10 +10,12 @@ import {
   type ControllerState,
   type JobSummary,
   type Lane,
+  REPO_NAMES,
   type RepoInfo,
   type RepoKey,
   type RepoName,
   SLOTS,
+  TASK_RE,
   agentInstructions,
   slotPorts,
   tomcatRunning,
@@ -51,14 +53,27 @@ export function listTasks(): string[] {
 // The parts of semoss-env's env.json this page shows.
 type Meta = {
   mode?: string
+  checkout?: string
   provisioned?: boolean
   slot?: number | null
   dbMode?: string
+  dbPlan?: Record<string, string>
   postgresDb?: string
   redis?: boolean
   withScheduler?: boolean
   createdAt?: string
   repos?: Partial<Record<RepoName, { path: string; managed?: boolean; branchCreated?: string | null }>>
+}
+
+/** Where a lane keeps one of its repos, as its env.json says; null when there is no such lane or repo. */
+export function lanePath(task: string, repo: string): string | null {
+  if (!TASK_RE.test(task) || !Object.values(REPO_NAMES).includes(repo as RepoName)) return null
+  try {
+    const meta: Meta = JSON.parse(fs.readFileSync(path.join(ENVS_DIR, task, "env.json"), "utf8"))
+    return meta.repos?.[repo as RepoName]?.path ?? null
+  } catch {
+    return null
+  }
 }
 
 async function readLane(task: string, ps: string | null, job: JobSummary | null, constants: Record<string, string>): Promise<Lane | null> {
@@ -84,7 +99,7 @@ async function readLane(task: string, ps: string | null, job: JobSummary | null,
       const role: RepoInfo["role"] = info.branchCreated ? "branch" : info.managed ? "build-copy" : info.path === mainCheckouts[name] ? "main" : "attached"
       // the main checkout is not this lane's business; a finished command means the cached answer may be stale
       const git = role === "main" ? { branch: "", dirty: false } : cached(`git:${info.path}:${job?.id}:${job?.status}`, 20_000, () => probes.git(info.path))
-      return [Promise.resolve(git).then((found): RepoInfo => ({ name, path: info.path, role, ...found }))]
+      return [Promise.resolve(git).then((found): RepoInfo => ({ name, path: info.path, role, branchCreated: info.branchCreated ?? null, ...found }))]
     })
   )
 
@@ -104,10 +119,14 @@ async function readLane(task: string, ps: string | null, job: JobSummary | null,
   return {
     task,
     mode: full ? "full" : "ui-only",
+    checkout: meta.checkout === "clone" ? "clone" : "worktree",
     state,
     slot,
     db: meta.postgresDb ?? "",
     dbShared: meta.dbMode === "shared",
+    sharedSchemas: Object.entries(meta.dbPlan ?? {})
+      .filter(([name, setting]) => setting === "shared" && /^[a-z0-9_]{1,63}$/.test(name))
+      .map(([name]) => name),
     redis: meta.redis !== false,
     scheduler: meta.withScheduler === true,
     createdAt: meta.createdAt ?? "",
@@ -125,7 +144,7 @@ async function readLane(task: string, ps: string | null, job: JobSummary | null,
 const booked = globalThis as { lanesNextRead?: ReturnType<typeof setTimeout> }
 
 export async function readState(): Promise<ControllerState> {
-  const { found, branchFlag, prFlag, constants, configError } = kit()
+  const { found, branchFlag, checkoutFlag, prFlag, syncConfigFlag, constants, configError } = kit()
   const jobs = listJobs() // newest first
   const latest = (match: (job: JobSummary) => boolean) => jobs.find(match) ?? null
   const templateJob = latest((job) => job.action === "setup-template-db")
@@ -172,6 +191,8 @@ export async function readState(): Promise<ControllerState> {
     demo: DEMO,
     toolFound: found,
     branchFlag,
+    checkoutFlag,
+    syncConfigFlag,
     prFlag,
     problems,
     mainUp,

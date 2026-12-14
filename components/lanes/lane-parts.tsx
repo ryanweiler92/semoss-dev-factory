@@ -7,6 +7,7 @@ import * as React from "react"
 
 import { CopyButton } from "@/components/lanes/bits"
 import { StatusBeacon } from "@/components/lanes/motion-primitives"
+import { Checkbox } from "@/components/ui/checkbox"
 import { type IssueLink, type Lane, MAIN_PORT, type RepoInfo, issueName, linkUrl, slotPorts } from "@/lib/lanes/logic"
 import { cn } from "@/lib/utils"
 
@@ -17,6 +18,7 @@ export const VERBS: Record<string, string> = {
   reload: "Reloading",
   "reload-full": "Rebuilding",
   "ui-build": "Building its UI",
+  "sync-config": "Syncing config",
   "reset-data": "Resetting its data",
   rm: "Removing",
 }
@@ -83,6 +85,22 @@ export function Warning({ children }: { children: React.ReactNode }) {
       <StatusBeacon tone="busy" className="size-2" />
       {children}
     </span>
+  )
+}
+
+export function SchedulerChoice({ checked, onChange }: { checked: boolean; onChange: (off: boolean) => void }) {
+  return (
+    <label className="flex basis-full cursor-pointer items-start gap-3 text-sm">
+      <Checkbox className="mt-0.5" checked={checked} onCheckedChange={onChange} />
+      <span className="flex flex-col gap-0.5">
+        <span className="font-medium">Disable scheduled jobs in this lane</span>
+        <span className="text-pretty text-muted-foreground">
+          {checked
+            ? "Teamwork routines and other scheduled jobs will stay off in this lane."
+            : "Scheduling follows main. The job queue starts empty by default. Copying jobs can send emails or call external services twice."}
+        </span>
+      </span>
+    </label>
   )
 }
 

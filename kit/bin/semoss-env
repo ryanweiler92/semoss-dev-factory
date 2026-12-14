@@ -15,8 +15,10 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 def _lanes_root() -> Path:
@@ -84,8 +86,6 @@ PNPM_1218_LAUNCHER = Path(CONFIG.get("PNPM_BIN") or Path.home() / "Library/pnpm/
 # Java versions lane Tomcats accept, first = the one looked up when LANE_JAVA_HOME is blank
 LANE_JAVA_VERSIONS = (CONFIG.get("LANE_JAVA_VERSIONS") or "25").split()
 LANE_JAVA_HOME = CONFIG.get("LANE_JAVA_HOME") or _java_home(LANE_JAVA_VERSIONS[0])
-# where make-runtime-base.sh takes the live RDF_Map.prop and social.properties from
-RUNTIME_CONFIG_DIR = Path(CONFIG.get("RUNTIME_CONFIG_DIR") or BASE_SEMOSS)
 
 # host the SSO redirect URIs are registered for
 MS_HOST = CONFIG.get("SSO_HOST") or "localhost"
@@ -96,7 +96,7 @@ VALID_TASK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 RESERVED_TASKS = {"template", "postgres", "baseline", "main", "default", "admin", "system", "self", "0"}
 PROTECTED_DBS = {"postgres", PG_TEMPLATE, "template0", "template1"}
 TEXT_PATCH_EXTS = {".smss", ".json", ".properties", ".prop", ".xml"}
-PG_EXACT_URL_RE = re.compile(r"localhost:5432/postgres(?=$|[/?&;\s])")
+PG_EXACT_URL_RE = re.compile(r"(?<=jdbc:postgresql://)(?:localhost|127\.0\.0\.1)(?::5432)?/postgres(?=$|[/?&;\s])")
 
 VITE_BASE_PORTS = {
     "client": 5173,
@@ -158,7 +158,7 @@ def env_dir(task: str) -> Path:
     validate_task(task)
     base = ENVS_DIR.resolve()
     target = (ENVS_DIR / task).resolve()
-    if target.parent != base:
+    if target.parent != base or (ENVS_DIR / task).is_symlink():
         die(f"Invalid lane path for '{task}'.")
     return target
 
@@ -465,32 +465,84 @@ def create_pg_db(db_name: str, allow_recreate: bool = False) -> None:
 # ---- per-database plan: what each lane database gets ----
 # snapshot_copy: rows from semoss_template | fresh_copy: rows from primary "postgres" now
 # empty: tables, no rows | no_chats: snapshot copy minus chat history (modellogs) | shared: primary's own
+# H2 file databases: snapshot_copy = the runtime-base file | fresh_copy = main's file as it is on disk now | empty = no file
 DB_SETTINGS = ("snapshot_copy", "fresh_copy", "empty", "no_chats", "shared")
-DEFAULT_DB_PLAN = "*:snapshot_copy security:fresh_copy auditlogs:empty modellogs:no_chats"
-H2_DB_KEYS = {"LocalMasterDatabase": "localmaster", "scheduler": "scheduler", "UserTrackingDatabase": "usertracking"}
+DEFAULT_DB_PLAN = ("*:snapshot_copy security:fresh_copy themes:fresh_copy prompt:fresh_copy notification:fresh_copy "
+                   "auditlogs:empty modellogs:no_chats scheduler:empty")
+# system engines that are files when their .smss says jdbc:h2, and the name the plan gives each
+H2_DB_KEYS = {"LocalMasterDatabase": "localmaster", "scheduler": "scheduler", "UserTrackingDatabase": "usertracking",
+              "themes": "themes", "PromptDatabase": "prompt", "Notification": "notification", "Collaboration": "collaboration",
+              "AuditLogs": "auditlogs", "ModelInferenceLogsDatabase": "modellogs", "security": "security"}
+ENGINE_DIRS = ("db", "model", "storage", "vector", "function", "guardrail", "project")
+RUNTIME_FILES = ("RDF_Map.prop", "social.properties", "quartz.properties", "log4j2.xml", "config.properties",
+                 "ExploreInstanceDefaultWidget.json", "reactorToWidget.csv", "reactors.json")
+CONFIG_FOLDERS = ("config", "emailTemplates", "fedlet", "saml")
 CHAT_TABLES = ("message", "room")
 # emptied after security is copied: mail subscriptions a lane would fight over, sessions, one-time tokens
 SECURITY_SCRUB = ("ms_graph_subscription", "ms_graph_credential", "session_share", "token", "password_reset")
 PG_SCHEMA_RE = re.compile(r"[?&;]currentSchema=([A-Za-z0-9_]+)")
 
 
-def smss_value(text: str, key: str) -> str:
-    m = re.search(rf"(?m)^{key}[ \t]+(.*)$", text)
-    return m.group(1).strip() if m else ""
+def property_pattern(key: str) -> re.Pattern:
+    # Java properties allow whitespace, '=', ':' and empty values. Never eat the next line.
+    return re.compile(rf"(?m)^[ \t]*{re.escape(key)}(?=[ \t=:\r\n]|$)[ \t]*[=:]?[ \t]*([^\r\n]*)")
 
 
-def discover_lane_dbs() -> dict[str, dict]:
-    # databases the lane's engines use, read from runtime-base connection lines only
+def property_value(text: str, key: str) -> str:
+    matches = property_pattern(key).findall(text)
+    return matches[-1].strip() if matches else ""
+
+
+def set_property(text: str, key: str, value: object, sep: str = " ") -> str:
+    line = f"{key}{sep}{value}"
+    text, count = property_pattern(key).subn(lambda m: line, text)
+    if count:
+        return text
+    return text + ("" if text.endswith("\n") else "\n") + line + "\n"
+
+
+def descriptor_paths(folder: str, existing: Path | None = None) -> list[Path]:
+    # User engines need the matching data folder. A new descriptor alone is not an app.
+    paths = []
+    for src in sorted((BASE_SEMOSS / folder).glob("*.smss")):
+        system = folder == "db" and src.stem in H2_DB_KEYS
+        if (existing is None and system) or ((existing or RUNTIME_BASE) / folder / src.name).is_file():
+            paths.append(src)
+    return paths
+
+
+def pg_schema(text: str) -> str:
+    url = property_value(text, "CONNECTION_URL")
+    m = PG_SCHEMA_RE.search(url)
+    schema = (m[1] if m else (property_value(text, "SCHEMA") or "public")).lower()
+    if not re.fullmatch(r"[a-z0-9_]+", schema):
+        die("Unsupported Postgres schema in a lane engine descriptor.")
+    return schema
+
+
+def discover_lane_dbs(descriptors: dict[str, str] | None = None) -> dict[str, dict]:
+    if descriptors is None:
+        descriptors = {p.stem: p.read_text() for p in descriptor_paths("db")}
     found: dict[str, dict] = {}
-    for smss in sorted((RUNTIME_BASE / "db").glob("*.smss")):
-        text = smss.read_text(encoding="utf-8", errors="replace")
-        url = smss_value(text, "CONNECTION_URL")
-        if url.startswith("jdbc:h2") and smss.stem in H2_DB_KEYS:
-            found.setdefault(H2_DB_KEYS[smss.stem], {"kind": "h2", "engines": []})["engines"].append(smss.stem)
+    for engine, text in descriptors.items():
+        url = property_value(text, "CONNECTION_URL")
+        if url.startswith("jdbc:h2:") and engine in H2_DB_KEYS:
+            # The file plan only isolates files directly under the engine's lane folder.
+            location = re.sub(r"^jdbc:h2:(?:nio:|file:)?", "", url.partition(";")[0])
+            location = location.replace("@BaseFolder@", str(BASE_SEMOSS)).replace("@ENGINE@", engine)
+            if Path(location).parent != BASE_SEMOSS / "db" / engine:
+                die(f"Cannot isolate {engine}.smss. H2 must use a file in the engine's db folder.")
+            key, kind = H2_DB_KEYS[engine], "h2"
         elif PG_EXACT_URL_RE.search(url):
-            m = PG_SCHEMA_RE.search(url)
-            schema = (m.group(1) if m else (smss_value(text, "SCHEMA") or "public")).lower()
-            found.setdefault(schema, {"kind": "pg", "engines": []})["engines"].append(smss.stem)
+            key, kind = pg_schema(text), "pg"
+        else:
+            if engine in ("security", "scheduler"):
+                die(f"Cannot isolate {engine}.smss. Check main's JDBC URL before provisioning.")
+            continue
+        db = found.setdefault(key, {"kind": kind, "engines": []})
+        if db["kind"] != kind:
+            die(f"Database name '{key}' is used by both H2 and Postgres.")
+        db["engines"].append(engine)
     return found
 
 
@@ -506,8 +558,9 @@ def parse_db_plan(text: str, origin: str) -> dict[str, str]:
     return rules
 
 
-def resolve_db_plan(override: str | None = None, stored: dict | None = None, with_rooms: bool = False) -> dict:
-    dbs = discover_lane_dbs()
+def resolve_db_plan(override: str | None = None, stored: dict | None = None, with_rooms: bool = False,
+                    descriptors: dict[str, str] | None = None) -> dict:
+    dbs = discover_lane_dbs(descriptors)
     rules = parse_db_plan(CONFIG.get("LANE_DB_PLAN") or DEFAULT_DB_PLAN, f"LANE_DB_PLAN ({LANES_ENV})")
     if stored:
         rules.update(stored)
@@ -519,10 +572,21 @@ def resolve_db_plan(override: str | None = None, stored: dict | None = None, wit
     warnings: list[str] = []
     for key, info in sorted(dbs.items()):
         explicit = key in rules
-        setting = rules.get(key, star)
-        if info["kind"] == "h2" and setting not in ("snapshot_copy", "empty"):
+        # Also covers existing lanes.env files whose wildcard predates scheduler inheritance.
+        scheduler = "scheduler" in info["engines"] or key == "scheduler"
+        setting = rules.get(key, "empty" if scheduler else star)
+        if scheduler:
+            if len(info["engines"]) > 1:
+                errors.append(f"{key}: the scheduler needs a dedicated database to isolate its jobs.")
+            if setting == "shared":
+                errors.append(f"{key}: shared is refused. A lane must not run or change main's scheduled jobs.")
+            elif setting != "empty":
+                warnings.append(f"{key}: copied jobs can run again at startup and contact external services.")
+        if key != "security" and "security" in info["engines"] and setting == "shared":
+            errors.append(f"{key}: the security engine cannot be shared with main.")
+        if info["kind"] == "h2" and setting not in ("snapshot_copy", "fresh_copy", "empty"):
             if explicit:
-                errors.append(f"{key}: H2 file database, only snapshot_copy or empty work (two servers cannot share or live-copy an open file).")
+                errors.append(f"{key}: H2 file database, only snapshot_copy, fresh_copy or empty work (two servers cannot share an open file).")
             setting = "snapshot_copy"
         if setting == "no_chats" and key != "modellogs":
             if explicit:
@@ -677,17 +741,31 @@ def provision_lane_db(db_name: str, resolved: dict, allow_recreate: bool = False
         print("Emptied mail subscriptions, sessions and one-time tokens in the lane's security copy.")
 
 
-def apply_h2_plan(task: str, plan: dict | None) -> None:
-    # empty H2 database: remove its files from the lane copy; SEMOSS creates a new one on startup
+def apply_h2_plan(task: str, plan: dict | None, dbs: dict | None = None) -> None:
+    # empty: remove the files from the lane copy; SEMOSS creates a new database on startup
+    # fresh_copy: replace them with main's file. cp -c is an APFS clone, so the file is from one moment
+    # even while main has it open, and H2 opens it like a file left by a crash
     if not plan:
         return
     runtime = env_dir(task) / "runtime"
+    h2 = {k for k, v in (dbs if dbs is not None else discover_lane_dbs()).items() if v["kind"] == "h2"}  # the same name can be a Postgres schema
     for engine, key in H2_DB_KEYS.items():
-        if plan.get(key) != "empty":
+        lane_db = runtime / "db" / engine
+        if key in h2 and lane_db.resolve() != lane_db:
+            die(f"Refusing to use a linked H2 folder: {engine}")
+        setting = plan.get(key)
+        if key not in h2 or setting not in ("empty", "fresh_copy"):
             continue
-        for f in (runtime / "db" / engine).glob("*.db"):
+        live = sorted((BASE_SEMOSS / "db" / engine).glob("*.mv.db")) if setting == "fresh_copy" else []
+        if setting == "fresh_copy" and not live:
+            print(f"WARNING: main has no H2 file for {key} in {BASE_SEMOSS / 'db' / engine}; kept the snapshot copy.")
+            continue
+        for f in lane_db.glob("*.db"):
             f.unlink()
-        print(f"Emptied H2 database {key} ({engine}).")
+        lane_db.mkdir(parents=True, exist_ok=True)
+        for f in live:
+            run(["cp", "-c", str(f), str(lane_db / f.name)], check=True)
+        print(f"Copied H2 database {key} ({engine}) from main as it is now." if live else f"Emptied H2 database {key} ({engine}).")
 
 
 def find_node_modules(base: Path) -> set[Path]:
@@ -725,10 +803,22 @@ def clone_runtime(task: str, with_rooms: bool = False, with_node_modules: bool =
     skip = set() if with_node_modules else find_node_modules(RUNTIME_BASE / "project")
     left_out = 0
     for item in sorted(RUNTIME_BASE.iterdir()):
+        if item.name in CONFIG_FOLDERS or item.name in RUNTIME_FILES:
+            continue  # never install a stale top-level setting, even from an older runtime-base
         if item.name == "room" and not with_rooms:
             (runtime / "room").mkdir(exist_ok=True)
             continue
         left_out += clone_tree(item, runtime / item.name, skip)
+    for folder in CONFIG_FOLDERS:
+        src = BASE_SEMOSS / folder
+        if src.is_dir():
+            clone_tree(src, runtime / folder, set())
+    for folder in ENGINE_DIRS:
+        if (runtime / folder).is_symlink():
+            die(f"Refusing to modify a linked runtime folder: {folder}")
+        for smss in (runtime / folder).glob("*.smss"):
+            # Install only current descriptors after the DB plan is applied.
+            smss.unlink()
     (runtime / "redis").mkdir(exist_ok=True)
 
     # Rewrite absolute references to primary Semoss checkout across cloned text configs (fast rg scan, pruned walk fallback)
@@ -790,88 +880,169 @@ def symlink_tracked_semoss_dirs(task: str, meta: dict) -> None:
             dst.symlink_to(src)
 
 
-def render_initial_runtime_config(task: str, meta: dict) -> None:
-    """Render RDF_Map.prop, social.properties, and postgres .smss descriptors cleanly from runtime-base (used on new/reset-data)."""
+def main_config_paths() -> dict[str, Path]:
+    # Deployed Monolith can point outside the checkout, where the tracked files are templates.
+    override = CONFIG.get("RUNTIME_CONFIG_DIR")
+    if override:
+        return {name: Path(override) / name for name in ("RDF_Map.prop", "social.properties")}
+    rdf = BASE_SEMOSS / "RDF_Map.prop"
+    for xml in (TOMCAT_HOME / "conf/Catalina/localhost/Monolith.xml",
+                TOMCAT_HOME / "webapps/Monolith/WEB-INF/web.xml"):
+        if not xml.is_file():
+            continue
+        try:
+            root = ET.parse(xml)
+        except ET.ParseError:
+            die(f"Cannot determine main's RDF-MAP from {xml}. Check the file or set RUNTIME_CONFIG_DIR.")
+        paths = [p.get("value") for p in root.findall(".//{*}Parameter[@name='RDF-MAP']")]
+        paths.extend(p.findtext("{*}param-value") for p in root.findall(".//{*}context-param")
+                     if p.findtext("{*}param-name", "").strip() == "RDF-MAP")
+        if paths and paths[0] and Path(paths[0].strip()).is_absolute():
+            rdf = Path(paths[0].strip())
+            break
+    social = rdf.parent / "social.properties"
+    if rdf.is_file():
+        specified = Path(property_value(rdf.read_text(), "SOCIAL"))
+        if specified.is_absolute():
+            social = specified
+    return {"RDF_Map.prop": rdf, "social.properties": social}
+
+
+def live_runtime_sources(existing: Path | None = None) -> dict[Path, str]:
+    # Keep the files used to plan the DB and those we actually install in agreement.
+    sources: dict[Path, str] = {}
+    live = main_config_paths()
+    for name in RUNTIME_FILES:
+        src = live.get(name, BASE_SEMOSS / name)
+        if src.is_file():
+            sources[Path(name)] = src.read_bytes().decode()
+        elif name in live:
+            die(f"Missing live configuration: {src}. Check WS and RUNTIME_CONFIG_DIR in lanes.env.")
+    for folder in CONFIG_FOLDERS:
+        for src in sorted((BASE_SEMOSS / folder).rglob("*")):
+            if src.is_file() and src.suffix.lower() in TEXT_PATCH_EXTS | {".html", ".txt", ".yaml", ".yml", ".conf"}:
+                sources[src.relative_to(BASE_SEMOSS)] = src.read_bytes().decode()
+    for engine in ("scheduler", "security"):
+        rel = Path("db") / f"{engine}.smss"
+        if ((existing or RUNTIME_BASE) / rel).is_file() and not (BASE_SEMOSS / rel).is_file():
+            die(f"Missing live system engine: {rel}. Check WS in lanes.env.")
+    for folder in ENGINE_DIRS:
+        paths = descriptor_paths(folder, existing)
+        for src in paths:
+            sources[src.relative_to(BASE_SEMOSS)] = src.read_bytes().decode()
+        extra = len(list((BASE_SEMOSS / folder).glob("*.smss"))) - len(paths)
+        if extra:
+            print(f"Note: skipped {extra} main {folder} descriptor(s) without a matching snapshot or lane engine.")
+    return sources
+
+
+def database_sources(sources: dict[Path, str]) -> dict[str, str]:
+    return {p.stem: text for p, text in sources.items() if p.parts[0] == "db"}
+
+
+def lane_urls(text: str, task: str, old: dict, new: dict, social: bool = False) -> str:
+    host = f"{task}.localhost" if social else "localhost"
+    for src in ("localhost", "127.0.0.1", host):
+        text = re.sub(rf"http://{re.escape(src)}:{old['http']}(?=/(?:SemossWeb|Monolith)\b)",
+                      f"http://{host}:{new['http']}", text)
+    for src in {MS_HOST, "localhost", "127.0.0.1"}:
+        text = text.replace(f"https://{src}:{old['https']}/", f"https://{src}:{new['https']}/")
+    if not social:
+        endpoint = property_value(text, "SCHEDULER_ENDPOINT")
+        if endpoint:
+            origin = f"https://{MS_HOST}:{new['https']}" if endpoint.startswith("https://") else f"http://localhost:{new['http']}"
+            endpoint = re.sub(r"^https?://[^/]+", lambda m: origin, endpoint)
+            text = set_property(text, "SCHEDULER_ENDPOINT", endpoint)
+    return text
+
+
+def isolate_redis(text: str, port: int, rdf: bool) -> str:
+    # Sentinel and Cluster bypass the host and port. Older config.properties uses lowercase.
+    isolated = {"REDIS_HOST": "127.0.0.1", "REDIS_PORT": port, "REDIS_PASSWORD": "",
+                "REDIS_SENTINEL_ENABLED": "false", "REDIS_CLUSTER_ENABLED": "false"}
+    for key, value in isolated.items():
+        if rdf or property_pattern(key).search(text):
+            text = set_property(text, key, value, "=")
+        if property_pattern(key.lower()).search(text):
+            text = set_property(text, key.lower(), value, "=")
+    return text
+
+
+def render_rdf(text: str, task: str, meta: dict, ports: dict) -> str:
+    runtime = env_dir(task) / "runtime"
+    # Preserving these values keeps venv/node_env usable without copying them into a Git checkout.
+    text = re.sub(r"(?m)^(?![ \t]*(?:PYTHONHOME|NODE_ENV_DIR)\b).*$",
+                  lambda m: m[0].replace(str(BASE_SEMOSS), str(runtime)), text)
+    text = set_property(text, "BaseFolder", runtime)
+    text = set_property(text, "SOCIAL", runtime / "social.properties")
+    text = set_property(text, "LOW_PORT", ports["lowPort"])
+    text = set_property(text, "HIGH_PORT", ports["highPort"])
+    text = lane_urls(text, task, slot_ports(0), ports)
+
+    # Old lanes used false/true as the scheduler/Redis defaults, not user overrides.
+    scheduler = meta.setdefault("schedulerMode", "on" if meta.get("withScheduler") else "inherit")
+    if scheduler != "inherit":
+        text = set_property(text, "SCHEDULER_FORCE_DISABLE", "true" if scheduler == "off" else "false")
+    meta["withScheduler"] = property_value(text, "SCHEDULER_FORCE_DISABLE").lower() != "true"
+
+    redis = meta.setdefault("redisMode", "inherit" if meta.get("redis", True) else "off")
+    if redis != "inherit":
+        text = set_property(text, "REDIS_ENABLED", "true" if redis == "on" else "false", "=")
+    if redis == "off":
+        text = set_property(text, "SEMOSS_IS_CLUSTER_REDIS", "false", "=")
+    meta["redis"] = any((property_value(text, k) or property_value(text, k.lower())).lower() == "true"
+                        for k in ("REDIS_ENABLED", "SEMOSS_IS_CLUSTER_REDIS"))
+    return isolate_redis(text, ports["redis"], rdf=True)
+
+
+def render_runtime_config(task: str, meta: dict, sources: dict[Path, str]) -> dict[Path, bytes]:
     runtime = env_dir(task) / "runtime"
     ports = slot_ports(int(meta["slot"]))
-    db_name = meta["postgresDb"]
-    old_home = str(BASE_SEMOSS)
-
-    symlink_tracked_semoss_dirs(task, meta)
-
-    # RDF_Map.prop: point BaseFolder at lane runtime, keep NODE_ENV_DIR at shared primary node_env (so no symlink dirties worktrees)
-    rdf_text = (RUNTIME_BASE / "RDF_Map.prop").read_text(encoding="utf-8", errors="replace")
-    rdf_text = rdf_text.replace(old_home, str(runtime))
-    rdf_text = re.sub(r"(?m)^NODE_ENV_DIR\s+.*$", f"NODE_ENV_DIR {BASE_SEMOSS / 'js' / 'node_env'}", rdf_text)
-    # a venv inside the primary's py/ stays shared: the lane's fresh worktree has none
-    rdf_text = re.sub(r"(?m)^(PYTHONHOME\s+)" + re.escape(str(runtime)), rf"\g<1>{old_home}", rdf_text)
-    # always the lane's rendered social.properties, wherever the primary keeps its own
-    rdf_text = re.sub(r"(?m)^SOCIAL\s+.*$", f"SOCIAL\t{runtime / 'social.properties'}", rdf_text)
-    rdf_text = rdf_text.replace("http://localhost:9090/Monolith", f"http://localhost:{ports['http']}/Monolith")
-    if meta.get("redis", True):
-        rdf_text = re.sub(r"(?m)^REDIS_ENABLED\s*=?\s*\w+", "REDIS_ENABLED=true", rdf_text)
-        rdf_text = re.sub(r"(?m)^REDIS_PORT\s*=?\s*\d+", f"REDIS_PORT={ports['redis']}", rdf_text)
-    else:
-        rdf_text = re.sub(r"(?m)^REDIS_ENABLED\s*=?\s*\w+", "REDIS_ENABLED=false", rdf_text)
-    rdf_text = re.sub(r"(?m)^LOW_PORT\b.*\n?", "", rdf_text)
-    rdf_text = re.sub(r"(?m)^HIGH_PORT\b.*\n?", "", rdf_text)
-    rdf_text = re.sub(r"(?m)^SCHEDULER_FORCE_DISABLE\b.*\n?", "", rdf_text)
-    header = [f"LOW_PORT {ports['lowPort']}", f"HIGH_PORT {ports['highPort']}"]
-    if not meta.get("withScheduler", False):
-        header.append("SCHEDULER_FORCE_DISABLE true")
-    rdf_text = "\n".join(header) + "\n\n" + rdf_text
-    (runtime / "RDF_Map.prop").write_text(rdf_text, encoding="utf-8")
-
-    # social.properties
-    social_src = RUNTIME_BASE / "social.properties"
-    if social_src.exists():
-        stext = social_src.read_text(encoding="utf-8", errors="replace")
-        stext = stext.replace("http://localhost:9090/SemossWeb/", f"http://{task}.localhost:{ports['http']}/SemossWeb/")
-        stext = stext.replace("http://localhost:9090/Monolith/", f"http://{task}.localhost:{ports['http']}/Monolith/")
-        stext = stext.replace(f"https://{MS_HOST}:8443/", f"https://{MS_HOST}:{ports['https']}/")
-        (runtime / "social.properties").write_text(stext, encoding="utf-8")
-
-    # Patch ONLY descriptors whose JDBC database component is strictly `postgres` (exact match, won't touch postgres-dev/wealth_demo/etc.)
-    for base_smss in sorted((RUNTIME_BASE / "db").glob("*.smss")):
-        target_smss = runtime / "db" / base_smss.name
-        if not target_smss.exists():
-            continue
-        text = base_smss.read_text(encoding="utf-8", errors="replace").replace(old_home, str(runtime))
-        url = smss_value(text, "CONNECTION_URL")
-        schema_m = PG_SCHEMA_RE.search(url)
-        schema = (schema_m.group(1) if schema_m else (smss_value(text, "SCHEMA") or "public")).lower()
-        if PG_EXACT_URL_RE.search(text) and (meta.get("dbPlan") or {}).get(schema) != "shared":
-            text = PG_EXACT_URL_RE.sub(f"localhost:5432/{db_name}", text)
-            text = re.sub(r"(?m)^(DATABASE\s+)postgres\s*$", rf"\g<1>{db_name}", text)
-        if base_smss.name in ("Collaboration.smss", "AuditLogs.smss"):
-            text = re.sub(r"(?m)^(POOL_MIN_SIZE\s+)\d+", r"\g<1>2", text)
-            text = re.sub(r"(?m)^(POOL_MAX_SIZE\s+)\d+", r"\g<1>12", text)
-        target_smss.write_text(text, encoding="utf-8")
+    plan = meta.get("dbPlan") or {}
+    files = {}
+    for rel, text in sources.items():
+        if rel == Path("RDF_Map.prop"):
+            text = render_rdf(text, task, meta, ports)
+        else:
+            text = text.replace(str(BASE_SEMOSS), str(runtime))
+            if rel == Path("social.properties"):
+                text = lane_urls(text, task, slot_ports(0), ports, social=True)
+            if rel == Path("config.properties"):
+                text = isolate_redis(text, ports["redis"], rdf=False)
+            if rel.parts[0] == "db" and PG_EXACT_URL_RE.search(property_value(text, "CONNECTION_URL")):
+                schema = pg_schema(text)
+                if plan.get(schema) == "shared":
+                    if schema in ("security", "scheduler") or rel.stem in ("security", "scheduler"):
+                        die(f"Refusing to share {rel.name} with main.")
+                else:
+                    db_name = meta["postgresDb"]
+                    text = PG_EXACT_URL_RE.sub(f"localhost:5432/{db_name}", text)
+                    if property_value(text, "DATABASE") == "postgres":
+                        text = set_property(text, "DATABASE", db_name)
+        files[Path("runtime") / rel] = text.encode()
+    return files
 
 
 def rebind_runtime_slot(task: str, meta: dict, old_slot: int, new_slot: int) -> None:
-    """Update only slot-owned port lines in existing lane configs, preserving lane-local edits."""
+    # Preserve settings and local edits, never pull new config or change scheduling on resume.
+    old, new = slot_ports(old_slot), slot_ports(new_slot)
     runtime = env_dir(task) / "runtime"
-    old_p = slot_ports(old_slot)
-    new_p = slot_ports(new_slot)
-    symlink_tracked_semoss_dirs(task, meta)
-
-    rdf_path = runtime / "RDF_Map.prop"
-    if rdf_path.exists():
-        txt = rdf_path.read_text(encoding="utf-8", errors="replace")
-        txt = txt.replace(f"http://localhost:{old_p['http']}/Monolith", f"http://localhost:{new_p['http']}/Monolith")
-        txt = re.sub(r"(?m)^LOW_PORT\s+\d+", f"LOW_PORT {new_p['lowPort']}", txt)
-        txt = re.sub(r"(?m)^HIGH_PORT\s+\d+", f"HIGH_PORT {new_p['highPort']}", txt)
-        if meta.get("redis", True):
-            txt = re.sub(r"(?m)^REDIS_PORT\s*=?\s*\d+", f"REDIS_PORT={new_p['redis']}", txt)
-        rdf_path.write_text(txt, encoding="utf-8")
-
-    social_path = runtime / "social.properties"
-    if social_path.exists():
-        stxt = social_path.read_text(encoding="utf-8", errors="replace")
-        stxt = stxt.replace(f"http://{task}.localhost:{old_p['http']}/", f"http://{task}.localhost:{new_p['http']}/")
-        stxt = stxt.replace(f"https://{MS_HOST}:{old_p['https']}/", f"https://{MS_HOST}:{new_p['https']}/")
-        social_path.write_text(stxt, encoding="utf-8")
+    files = {}
+    for name in ("RDF_Map.prop", "social.properties", "config.properties"):
+        p = runtime / name
+        if p.exists():
+            text = p.read_bytes().decode()
+            if name != "config.properties":
+                text = lane_urls(text, task, old, new, social=name == "social.properties")
+            if name == "RDF_Map.prop":
+                text = set_property(text, "LOW_PORT", new["lowPort"])
+                text = set_property(text, "HIGH_PORT", new["highPort"])
+            if name == "RDF_Map.prop" or property_pattern("REDIS_PORT").search(text):
+                text = set_property(text, "REDIS_PORT", new["redis"], "=")
+            if property_pattern("redis_port").search(text):
+                text = set_property(text, "redis_port", new["redis"], "=")
+            files[Path("runtime") / name] = text.encode()
+    write_configs(task, files)
 
 
 def has_built_web_dist(web_root: Path) -> bool:
@@ -883,30 +1054,30 @@ def resolved_static_web_root(meta: dict) -> Path:
     return lane_web if has_built_web_dist(lane_web) else BASE_SEMOSSWEB
 
 
-def configure_tomcat(task: str, meta: dict, use_overlay: bool | None = None) -> None:
+def tomcat_config(task: str, meta: dict, use_overlay: bool | None = None, refresh: bool = True) -> dict[Path, bytes]:
     tc = env_dir(task) / "tomcat"
-    conf = tc / "conf"
-    for sub in ("conf/Catalina/localhost", "logs", "temp", "work", "webapps", "releases", "staged-classes/semoss", "staged-classes/monolith"):
-        (tc / sub).mkdir(parents=True, exist_ok=True)
-    if not (conf / "web.xml").exists():
-        for item in (TOMCAT_HOME / "conf").iterdir():
-            if item.name == "Catalina":
-                continue
-            dst = conf / item.name
-            if item.is_dir():
-                shutil.copytree(item, dst, dirs_exist_ok=True)
-            else:
-                shutil.copy2(item, dst)
+    conf = Path("tomcat/conf")
+    files = {}
+    if refresh:
+        root = TOMCAT_HOME / "conf"
+        for src in sorted(root.rglob("*")):
+            rel = src.relative_to(root)
+            if rel.parts[0] != "Catalina" and rel.name != "server.xml" and src.is_file():
+                files[conf / rel] = src.read_bytes()
 
     ports = slot_ports(int(meta["slot"]))
     sxml = (TOMCAT_HOME / "conf" / "server.xml").read_text(encoding="utf-8")
     # shutdown port: whatever the primary uses (8005 or 8006 seen)
-    sxml = re.sub(r'(<Server\s+port=")\d+(")', rf'\g<1>{ports["shutdown"]}\g<2>', sxml, count=1)
+    sxml, count = re.subn(r'(<Server\b[^>]*\sport=")\d+(")', rf'\g<1>{ports["shutdown"]}\g<2>', sxml, count=1)
+    if count != 1:
+        die("Cannot isolate the Tomcat shutdown port. Check the primary server.xml.")
+    sxml = sxml.replace('autoDeploy="true"', 'autoDeploy="false"')
+    if 'autoDeploy="false"' not in sxml:
+        die("Cannot disable autoDeploy. Check the primary server.xml.")
     for old, new in [
         ('port="9090"', f'port="{ports["http"]}"'),
         ('redirectPort="8443"', f'redirectPort="{ports["https"]}"'),
         ('port="8443"', f'port="{ports["https"]}"'),
-        ('autoDeploy="true"', 'autoDeploy="false"'),
     ]:
         if old not in sxml:
             die(f"Expected token '{old}' not found in primary server.xml; refusing to generate unsafe lane server.xml.")
@@ -914,7 +1085,7 @@ def configure_tomcat(task: str, meta: dict, use_overlay: bool | None = None) -> 
     sxml, removed_ctx = re.subn(r'\s*<Context\b[^>]*path="/Monolith"[^>]*/>', "", sxml)
     if removed_ctx == 0 and 'path="/Monolith"' in sxml:
         die("Failed to strip hardcoded /Monolith <Context> from primary server.xml.")
-    (conf / "server.xml").write_text(sxml, encoding="utf-8")
+    files[conf / "server.xml"] = sxml.encode()
 
     runtime = env_dir(task) / "runtime"
     cname = cookie_name(task)
@@ -937,11 +1108,11 @@ def configure_tomcat(task: str, meta: dict, use_overlay: bool | None = None) -> 
          reloadable="false">
   <Parameter name="RDF-MAP" value="{runtime}/RDF_Map.prop" override="false"/>
   <Parameter name="file-upload" value="{runtime}" override="false"/>
-  <Parameter name="temp-file-upload" value="/tmp" override="false"/>
+  <Parameter name="temp-file-upload" value="{tc}/temp" override="false"/>
   <Parameter name="log4jConfiguration" value="file:///{runtime}/log4j2.xml" override="false"/>{resources_block}
 </Context>
 """
-    (conf / "Catalina" / "localhost" / "Monolith.xml").write_text(mxml, encoding="utf-8")
+    files[conf / "Catalina/localhost/Monolith.xml"] = mxml.encode()
 
     doc_web = resolved_static_web_root(meta)
     wxml = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -949,8 +1120,19 @@ def configure_tomcat(task: str, meta: dict, use_overlay: bool | None = None) -> 
          path="/SemossWeb"
          reloadable="false"/>
 """
-    (conf / "Catalina" / "localhost" / "SemossWeb.xml").write_text(wxml, encoding="utf-8")
+    files[conf / "Catalina/localhost/SemossWeb.xml"] = wxml.encode()
 
+    return files
+
+
+def configure_tomcat(task: str, meta: dict, use_overlay: bool | None = None, refresh: bool = False) -> None:
+    tc = env_dir(task) / "tomcat"
+    for sub in ("conf/Catalina/localhost", "logs", "temp", "work", "webapps", "releases", "staged-classes/semoss", "staged-classes/monolith"):
+        (tc / sub).mkdir(parents=True, exist_ok=True)
+    files = tomcat_config(task, meta, use_overlay, refresh or not (tc / "conf/web.xml").exists())
+    write_configs(task, files)
+
+    cname = cookie_name(task)
     deployed_webxml = tc / "releases" / "current" / "WEB-INF" / "web.xml"
     if deployed_webxml.exists():
         wtxt = deployed_webxml.read_text(encoding="utf-8", errors="replace")
@@ -988,7 +1170,7 @@ def write_stamp(task: str, meta: dict) -> None:
 def assert_not_primary_repo(repo: Path, label: str) -> None:
     rp = repo.resolve()
     if rp == BASE_SEMOSS.resolve() or rp == BASE_MONOLITH.resolve():
-        die(f"Refusing to run Maven inside primary checkout ({label}: {rp}). Side lanes must build only in dedicated worktrees.")
+        die(f"Refusing to run Maven inside primary checkout ({label}: {rp}). Side lanes must build only in dedicated checkouts.")
 
 
 def stage_full_war(task: str, meta: dict) -> tuple[dict, set[str]]:
@@ -1189,6 +1371,7 @@ def tomcat_env(task: str, meta: dict) -> dict[str, str]:
         "TOMCAT_HTTPS_PORT": str(ports["https"]),
         "TOMCAT_SHUTDOWN_PORT": str(ports["shutdown"]),
         "TOMCAT_DEBUG_ADDRESS": f"127.0.0.1:{ports['debug']}",
+        "REDIS_PASSWORD": "", "redis_password": "",  # blank RDF values fall back to the environment
         "CATALINA_OPTS": os.environ.get("CATALINA_OPTS", DEFAULT_JVM_OPTS),
         "LANES_ROOT": str(LANES_ROOT),
         "TOMCAT_ROOT": str(TOMCAT_HOME),
@@ -1261,8 +1444,165 @@ def fetch_origin(name: str, base_repo: Path) -> None:
     print(f"WARNING: git fetch origin did not fully succeed in {name}; continuing with the refs already there.")
 
 
+def create_lane_clone(base_repo: Path, dest: Path, commit: str, branch: str | None) -> None:
+    source = ["git", "-C", str(base_repo)]
+    clone = ["git", "-C", str(dest)]
+    # Preserve case-distinct upstream refs on Macs where the source uses reftable.
+    storage = run([*source, "config", "--get", "extensions.refStorage"], check=False, capture=True).stdout.strip()
+    fmt = ["--ref-format=reftable"] if storage == "reftable" else []
+    run(["git", "clone", "--local", "--no-hardlinks", "--dissociate", "--no-checkout", "--no-tags",
+         "--single-branch", "--origin", "lane-source", *fmt, "--", str(base_repo), str(dest)])
+
+    # The primary's local branches are not evidence that a commit has been pushed.
+    run([*clone, "remote", "remove", "lane-source"])
+    initial = run([*clone, "symbolic-ref", "-q", "HEAD"], check=False, capture=True).stdout.strip()
+    if initial:
+        run([*clone, "update-ref", "-d", initial])
+    origin = run([*source, "config", "--get", "remote.origin.url"], check=False, capture=True).stdout.strip()
+    if origin:
+        run([*clone, "remote", "add", "origin", origin])
+        push_urls = run([*source, "config", "--get-all", "remote.origin.pushurl"], check=False, capture=True)
+        for url in push_urls.stdout.splitlines():
+            run([*clone, "remote", "set-url", "--add", "--push", "origin", url])
+    # Also fetch the exact commit in case the source borrowed its objects from another repo.
+    run([*clone, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(base_repo), commit,
+         "+refs/remotes/origin/*:refs/remotes/origin/*", "^refs/remotes/origin/HEAD"])
+    start = ["--no-track", "-c", branch] if branch else ["--detach"]
+    run([*clone, "switch", *start, commit])
+
+
+def replace_file(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def database_target(content: bytes) -> tuple[str, str]:
+    text = content.decode()
+    url = property_value(text, "CONNECTION_URL")
+    schema = pg_schema(text) if url.startswith("jdbc:postgresql:") else ""
+    return re.split(r"[?;]", url)[0], schema
+
+
+def changed_properties(old: bytes, new: bytes) -> list[str]:
+    # The preview can be shared in a job log. Never print values or a raw diff.
+    pattern = re.compile(r"(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_.-]*)[ \t=:]+([^\r\n]*)")
+    before = dict(pattern.findall(old.decode()))
+    after = dict(pattern.findall(new.decode()))
+    return sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
+
+
+def write_configs(task: str, files: dict[Path, bytes], sync: bool = False, dry_run: bool = False) -> None:
+    lane = env_dir(task)
+    changed = {}
+    for rel, data in files.items():
+        dst = lane / rel
+        if dst.resolve() != dst or dst.is_symlink() or (dst.exists() and not dst.is_file()):
+            die(f"Refusing a linked or invalid configuration path: {rel}")
+        old = dst.read_bytes() if dst.exists() else None
+        if old == data:
+            continue
+        if sync:
+            print(f"  {rel}")
+            if dry_run and rel.parts[0] == "runtime" and rel.suffix in (".prop", ".properties", ".smss"):
+                keys = changed_properties(old or b"", data)
+                if keys:
+                    print(f"    {', '.join(keys)}")
+            if rel.parts[:2] == ("runtime", "db") and old and database_target(old) != database_target(data):
+                die(f"Database target changed for {rel}. Sync cannot migrate data. Review the lane descriptor first.")
+        changed[rel] = old
+    if sync and not changed:
+        print("  Already up to date.")
+    if dry_run or not changed:
+        return
+
+    if sync:
+        backups = lane / "config-backups"
+        if backups.is_symlink():
+            die("Refusing a linked config-backups directory.")
+        backups.mkdir(mode=0o700, exist_ok=True)
+        backup = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=backups))
+        for rel, old in changed.items():
+            if old is not None:
+                replace_file(backup / rel, old)
+        print(f"Previous configuration saved in {backup}")
+
+    applied = []
+    try:
+        for rel in changed:
+            replace_file(lane / rel, files[rel])
+            applied.append(rel)
+    except BaseException:
+        for rel in reversed(applied):
+            old = changed[rel]
+            if old is None:
+                (lane / rel).unlink()
+            else:
+                replace_file(lane / rel, old)
+        raise
+
+
+def config_summary(meta: dict) -> None:
+    print(f"Scheduler: {'enabled' if meta['withScheduler'] else 'disabled'} ({meta['schedulerMode']}). "
+          f"Lane Redis: {'on' if meta['redis'] else 'off'} ({meta['redisMode']}).")
+    if meta["withScheduler"]:
+        print("WARNING: existing jobs may run at startup. Integrations can contact real external services.")
+
+
+def legacy_scheduler_snapshot(meta: dict) -> bool:
+    # Sync preserves the existing DB plan. A future reset should not import the old default queue.
+    return meta.get("legacySchedulerSnapshot", False) or (
+        "schedulerMode" not in meta and not meta.get("withScheduler")
+        and (meta.get("dbPlan") or {}).get("scheduler") == "snapshot_copy"
+    )
+
+
+def cmd_sync_config(args: argparse.Namespace) -> None:
+    task = validate_task(args.task)
+    with contextlib.nullcontext() if args.dry_run else global_lock():
+        meta = load_meta(task)
+        lane = env_dir(task)
+        if meta.get("mode") != "full" or not meta.get("provisioned") or not (lane / "runtime").is_dir():
+            die("Sync requires a fully provisioned server lane.")
+        if meta.get("slot") not in (1, 2, 3) or meta.get("task") != task:
+            die("Invalid lane metadata. Check the task name and slot.")
+        if not meta.get("dbOwned") or meta.get("postgresDb") != pg_db_name(task):
+            die("Sync requires a lane with its own database. It cannot isolate a legacy shared database.")
+        if any((meta.get("dbPlan") or {}).get(key) == "shared" for key in ("scheduler", "security")):
+            die("Sync cannot use a shared scheduler or security database.")
+        if not args.dry_run and (tomcat_pid_for(lane / "tomcat") or redis_pid_for(task)
+                                 or (lane / "tomcat/temp/.restart-tomcat.lock").exists()):
+            die(f"Stop the lane first with 'semoss-env down {task}'.")
+        if legacy_scheduler_snapshot(meta):
+            meta["legacySchedulerSnapshot"] = True
+        if args.scheduler:
+            meta["schedulerMode"] = args.scheduler
+        if args.redis:
+            meta["redisMode"] = args.redis
+
+        sources = live_runtime_sources(lane / "runtime")
+        discover_lane_dbs(database_sources(sources))
+        files = render_runtime_config(task, meta, sources)
+        files.update(tomcat_config(task, meta))
+        files[Path("env.json")] = (json.dumps(meta, indent=2) + "\n").encode()
+        config_summary(meta)
+        print(f"Config changes for '{task}'" + (" (dry run):" if args.dry_run else ":"))
+        write_configs(task, files, sync=True, dry_run=args.dry_run)
+        if not args.dry_run:
+            print(f"Configuration synced. Lane remains stopped. Start it with: semoss-env up {task}")
+
+
 def cmd_new(args: argparse.Namespace) -> None:
     task = validate_task(args.task)
+    if args.db == "shared":
+        die("--db shared bypasses security isolation. Use --db-plan to share individual allowed schemas.")
+    sources = live_runtime_sources() if args.mode == "full" else {}
     requested = {r.strip().lower() for r in args.repos.split(",") if r.strip()} if args.repos else set()
     unknown = requested - {"semoss", "monolith", "web"}
     if unknown:
@@ -1317,6 +1657,7 @@ def cmd_new(args: argparse.Namespace) -> None:
         ensure_no_id_collision(task)
 
         # Preflight ALL external paths, branches, refs, and slot availability BEFORE creating anything
+        commits: dict[str, str] = {}
         for name, key, base_repo, ext, req_wt in repo_specs:
             if ext:
                 p = Path(ext).expanduser().resolve()
@@ -1326,14 +1667,16 @@ def cmd_new(args: argparse.Namespace) -> None:
                     assert_not_primary_repo(p, name)
                     ensure_no_backend_worktree_collision(p, name)
             elif key in requested or req_wt:
-                ref_ok = run(["git", "-C", str(base_repo), "rev-parse", "--verify", "--quiet", f"{ref_for(key)}^{{commit}}"], check=False)
+                ref_ok = run(["git", "-C", str(base_repo), "rev-parse", "--verify", "--quiet", "--end-of-options",
+                              f"{ref_for(key)}^{{commit}}"], check=False, capture=True)
                 if ref_ok.returncode != 0:
                     die(f"Git ref '{ref_for(key)}' not found in {name}.")
-                if key in requested and not pr_ref:
+                commits[key] = ref_ok.stdout.strip()
+                if args.checkout == "worktree" and key in requested and not pr_ref:
                     branch = lane_branch
                     exists_br = run(["git", "-C", str(base_repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False)
                     if exists_br.returncode == 0:
-                        die(f"Branch '{branch}' already exists in {name}. Delete it or choose a different task or branch name.")
+                        die(f"Branch '{branch}' already exists in {name}. Choose a different name or use --checkout clone.")
 
         slot = None
         if args.mode == "full":
@@ -1341,10 +1684,10 @@ def cmd_new(args: argparse.Namespace) -> None:
             if slot is None:
                 die("No free side slot available (1..3). Park a running lane with `semoss-env down <task>` first.")
 
-        db_name = pg_db_name(task) if (args.mode == "full" and args.db == "isolated") else "postgres"
+        db_name = pg_db_name(task) if args.mode == "full" else "postgres"
         resolved = None
-        if args.mode == "full" and args.db == "isolated":
-            resolved = resolve_db_plan(args.db_plan, with_rooms=args.with_rooms)
+        if args.mode == "full":
+            resolved = resolve_db_plan(args.db_plan, with_rooms=args.with_rooms, descriptors=database_sources(sources))
             report_db_plan(resolved)
         created_wts: list[tuple[Path, Path, str | None]] = []
         repos: dict[str, dict] = {}
@@ -1354,6 +1697,14 @@ def cmd_new(args: argparse.Namespace) -> None:
             for name, key, base_repo, ext, req_wt in repo_specs:
                 if ext:
                     repos[name] = {"path": str(Path(ext).expanduser().resolve()), "managed": False, "branchCreated": None}
+                elif args.checkout == "clone" and (key in requested or req_wt):
+                    dest = src_dir / name
+                    branch = lane_branch if key in requested and not pr_ref else None
+                    print(f"Creating {name} full clone ({branch or 'detached'}) at {dest} from {ref_for(key)}...")
+                    create_lane_clone(base_repo, dest, commits[key], branch)
+                    repos[name] = {"path": str(dest), "managed": True, "branchCreated": branch, "baseCommit": commits[key]}
+                    if key in requested and pr_ref:
+                        repos[name]["pr"] = args.pr
                 elif key in requested and pr_ref:
                     wt = src_dir / name
                     print(f"Creating detached {name} worktree at pull request #{args.pr} head ({wt})...")
@@ -1379,22 +1730,26 @@ def cmd_new(args: argparse.Namespace) -> None:
             meta = {
                 "task": task,
                 "mode": args.mode,
+                "checkout": args.checkout,
                 "provisioned": False,
                 "slot": slot,
                 "dbMode": ("mixed" if resolved and "shared" in resolved["plan"].values() else args.db),
                 "dbPlan": resolved["plan"] if resolved else None,
                 "dbOwned": False,  # Flip True ONLY after create_pg_db succeeds!
                 "postgresDb": db_name,
-                "redis": args.redis == "on",
-                "withScheduler": args.with_scheduler,
+                "redisMode": args.redis,
+                "schedulerMode": args.scheduler,
                 "useStagedOverlay": False,
                 "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "repos": repos,
                 "deployedBuild": {},
             }
+            if args.mode == "full":
+                files = render_runtime_config(task, meta, sources)
+                config_summary(meta)
             save_meta(task, meta)
         except BaseException:
-            # Clean unwind if worktree creation failed partway
+            # Clones live entirely under env_dir. Only worktrees need Git cleanup.
             for base_repo, wt, branch in reversed(created_wts):
                 run(["git", "-C", str(base_repo), "worktree", "remove", "--force", str(wt)], check=False)
                 if branch:
@@ -1411,23 +1766,19 @@ def cmd_new(args: argparse.Namespace) -> None:
         web_path = Path(repos["SemossWeb"]["path"])
         print(f"UI-only lane '{task}' created at {web_path}.")
         if not (web_path / "node_modules").exists():
-            print("Note: install frontend deps once inside that worktree before running Vite:")
+            print("Note: install frontend deps once inside that checkout before running Vite:")
             print(f'  cd "{web_path}" && sh ~/Library/pnpm/.tools/pnpm/12.18.0/bin/pnpm install --frozen-lockfile --filter "@semoss/collaboration..." --filter "@semoss/client..."')
         print(f"Start Vite with: semoss-env ui {task} --package collaboration --backend 0")
         return
 
     clone_runtime(task, with_rooms=args.with_rooms, with_node_modules=args.with_node_modules)
-    if args.db == "isolated":
-        apply_h2_plan(task, meta.get("dbPlan"))
-        provision_lane_db(db_name, resolved, allow_recreate=False)
-        with global_lock():
-            meta["dbOwned"] = True
-            save_meta(task, meta)
-    else:
-        print("WARNING: --db shared connects this lane to primary Postgres DB 'postgres' (read/write, including startup cleanup).")
-        print("WARNING: on startup the lane deletes security records for apps missing from its snapshot folders, on main. Prefer the default plan.")
-
-    render_initial_runtime_config(task, meta)
+    symlink_tracked_semoss_dirs(task, meta)
+    write_configs(task, files)
+    apply_h2_plan(task, meta["dbPlan"], resolved["dbs"])
+    provision_lane_db(db_name, resolved, allow_recreate=False)
+    with global_lock():
+        meta["dbOwned"] = True
+        save_meta(task, meta)
     tc = env_dir(task) / "tomcat"
     if args.no_build:
         with global_lock():
@@ -1538,7 +1889,7 @@ def cmd_down(args: argparse.Namespace) -> None:
             print(f"Lane '{task}' is ui-only (no backend processes to stop).")
             return
         stop_lane_processes(task, meta)
-        print(f"Lane '{task}' parked (worktrees, runtime files, and Postgres DB '{meta['postgresDb']}' preserved).")
+        print(f"Lane '{task}' parked (checkouts, runtime files, and Postgres DB '{meta['postgresDb']}' preserved).")
 
 
 def cmd_reload(args: argparse.Namespace) -> None:
@@ -1762,7 +2113,7 @@ def cmd_ui_build(args: argparse.Namespace) -> None:
     web_root = Path(meta["repos"]["SemossWeb"]["path"])
     # the primary Tomcat serves that checkout's dist/ as it is: a build there would change the UI on :9090
     if web_root.resolve() == BASE_SEMOSSWEB.resolve():
-        die(f"Lane '{task}' has no SemossWeb worktree of its own (it uses the primary checkout); refusing to build there. "
+        die(f"Lane '{task}' has no SemossWeb checkout of its own (it uses the primary checkout); refusing to build there. "
             "Create the lane with `--repos web` to build its UI.")
     if not web_root.is_dir():
         die(f"SemossWeb folder of lane '{task}' is missing: {web_root}")
@@ -1770,7 +2121,7 @@ def cmd_ui_build(args: argparse.Namespace) -> None:
     scope = ["--filter", f"@semoss/{args.package}..."] if args.package else []
     pnpm = pnpm_command()
     t0 = time.monotonic()
-    # on every build, not only in a fresh worktree: a no-op when up to date, and stale packages fail the build in odd ways
+    # Run on every build. Stale packages fail in odd ways.
     print(f"Installing frontend dependencies in {web_root}...")
     if run([*pnpm, "install", "--frozen-lockfile", *scope], cwd=web_root, check=False).returncode != 0:
         die(f"pnpm install failed in {web_root}; nothing was built.")
@@ -1831,6 +2182,7 @@ def status_json() -> list[dict]:
         rows.append({
             "task": task,
             "mode": m["mode"],
+            "checkout": m.get("checkout", "worktree"),
             "state": "UI-ONLY" if ui_only else ("UP" if pid else ("PARTIAL" if not m.get("provisioned") else "PARKED")),
             "slot": slot,
             "ports": ports,
@@ -1878,20 +2230,86 @@ def cmd_reset_data(args: argparse.Namespace) -> None:
         meta = load_meta(task)
         if meta["mode"] != "full":
             die(f"Lane '{task}' is ui-only and has no runtime data.")
+        if not meta.get("dbOwned") or meta.get("postgresDb") != pg_db_name(task):
+            die("Data reset requires a lane with its own database.")
+        sources = live_runtime_sources()
+        stored = dict(meta.get("dbPlan") or {})
+        if legacy_scheduler_snapshot(meta):
+            stored.pop("scheduler", None)
+            meta.pop("legacySchedulerSnapshot", None)
+        resolved = resolve_db_plan(args.db_plan, stored=stored, with_rooms=args.with_rooms,
+                                   descriptors=database_sources(sources))
+        report_db_plan(resolved)
+        meta["dbPlan"] = resolved["plan"]
+        meta["dbMode"] = "mixed" if "shared" in resolved["plan"].values() else "isolated"
+        files = render_runtime_config(task, meta, sources)
+        config_summary(meta)
         stop_lane_processes(task, meta)
-        resolved = None
-        if meta.get("dbOwned"):
-            resolved = resolve_db_plan(args.db_plan, stored=meta.get("dbPlan"), with_rooms=args.with_rooms)
-            report_db_plan(resolved)
-            meta["dbPlan"] = resolved["plan"]
-            meta["dbMode"] = "mixed" if "shared" in resolved["plan"].values() else "isolated"
         clone_runtime(task, with_rooms=args.with_rooms, with_node_modules=args.with_node_modules)
-        if resolved:
-            apply_h2_plan(task, meta["dbPlan"])
-            provision_lane_db(meta["postgresDb"], resolved, allow_recreate=True)
-        render_initial_runtime_config(task, meta)
+        symlink_tracked_semoss_dirs(task, meta)
+        write_configs(task, files)
+        apply_h2_plan(task, meta["dbPlan"], resolved["dbs"])
+        provision_lane_db(meta["postgresDb"], resolved, allow_recreate=True)
+        configure_tomcat(task, meta, refresh=True)
         save_meta(task, meta)
     print(f"Lane '{task}' data reset complete.")
+
+
+def check_clone_removal(repo: Path, base_commit: str) -> None:
+    # Deleting a clone also deletes its Git history. --force covers only working files.
+    if not (repo / ".git").is_dir() or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_commit):
+        die(f"Cannot verify the clone or its starting commit at {repo}. Refusing to remove it.")
+
+    def inspect(*args: str) -> str:
+        result = run(["git", "-C", str(repo), *args], check=False, capture=True)
+        if result.returncode:
+            die(f"Cannot verify the clone at {repo}. Refusing to remove it. {result.stderr.strip()}")
+        return result.stdout.strip()
+
+    if "\0\0worktree " in inspect("worktree", "list", "--porcelain", "-z"):
+        die(f"Clone {repo} has linked worktrees. Remove those worktrees first.")
+    if inspect("for-each-ref", "--format=%(refname)", "refs/stash"):
+        die(f"Clone {repo} has stashed changes. Save them outside the lane and clear the stash before removal.")
+    # A switch away from detached HEAD can leave a commit only in the reflog.
+    # Checking the entire reflog would also block every normal amend and rebase.
+    log = inspect("reflog", "show", "--format=%H %gs", "HEAD").splitlines()
+    detached = set()
+    for event, previous in zip(log, log[1:]):
+        old, _, action = previous.partition(" ")
+        if action.startswith("commit") and event.partition(" ")[2].startswith(f"checkout: moving from {old} to "):
+            detached.add(old)
+    commit = inspect("rev-list", "-1", "HEAD", "--branches", "--tags", *detached, "--not", "--remotes", base_commit, "--")
+    if commit:
+        die(f"Clone {repo} has unpushed commits ({commit[:12]}). Push the work from this clone or fetch its remote branches before removal.")
+
+
+def check_managed_checkouts(task: str, meta: dict, checkout: str, force: bool) -> None:
+    dirty: list[str] = []
+    for name, info in meta.get("repos", {}).items():
+        if info.get("managed"):
+            p = Path(info["path"]).resolve()
+            if env_dir(task).resolve() not in p.parents:
+                die(f"Managed checkout path '{p}' is outside lane root; aborting.")
+            for other in all_tasks():
+                if other == task:
+                    continue
+                om = load_meta(other)
+                op = om.get("repos", {}).get(name, {}).get("path")
+                if op and Path(op).resolve() == p:
+                    die(f"Managed {name} checkout '{p}' is still attached to lane '{other}'. Remove '{other}' first.")
+            if not p.exists():
+                continue
+            if checkout == "clone":
+                check_clone_removal(p, info.get("baseCommit", ""))
+            status = run(["git", "-C", str(p), "status", "--porcelain", "--untracked-files=normal"], capture=True, check=False)
+            if status.returncode:
+                die(f"Cannot check for changes in {p}. Refusing to remove it. {status.stderr.strip()}")
+            if status.stdout:
+                dirty.append(f"{name} ({p})")
+    if dirty and not force:
+        die("Refusing to remove lane with uncommitted/untracked changes in managed checkouts:\n  - "
+            + "\n  - ".join(dirty)
+            + "\nSave your work elsewhere or re-run with `--force` to discard those changes.")
 
 
 def cmd_rm(args: argparse.Namespace) -> None:
@@ -1900,28 +2318,12 @@ def cmd_rm(args: argparse.Namespace) -> None:
         meta = load_meta(task)
         base_map = {"Semoss": BASE_SEMOSS, "Monolith": BASE_MONOLITH, "SemossWeb": BASE_SEMOSSWEB}
 
-        # Check no other lane attaches any of our managed worktrees
-        for name, info in meta.get("repos", {}).items():
-            if info.get("managed"):
-                mp = str(Path(info["path"]).resolve())
-                for other in all_tasks():
-                    if other == task:
-                        continue
-                    om = load_meta(other)
-                    op = om.get("repos", {}).get(name, {}).get("path")
-                    if op and str(Path(op).resolve()) == mp:
-                        die(f"Managed {name} worktree '{mp}' is still attached to lane '{other}'. Remove '{other}' first.")
+        checkout = meta.get("checkout", "worktree")
+        if checkout not in ("worktree", "clone"):
+            die(f"Unknown checkout type for '{task}'. Refusing to remove it.")
 
-        dirty_wts: list[str] = []
-        for name, info in meta.get("repos", {}).items():
-            if info.get("managed"):
-                p = Path(info["path"])
-                if p.exists() and git_info(p)["dirty"]:
-                    dirty_wts.append(f"{name} ({p})")
-        if dirty_wts and not args.force:
-            die("Refusing to remove lane with uncommitted/untracked changes in managed worktrees:\n  - "
-                + "\n  - ".join(dirty_wts)
-                + "\nCommit/stash them or re-run with `--force`.")
+        # A failed check must leave the server and database intact.
+        check_managed_checkouts(task, meta, checkout, args.force)
 
         if not args.yes:
             db_note = meta.get("postgresDb") if meta.get("dbOwned") else "shared/unowned (not dropped)"
@@ -1932,16 +2334,18 @@ def cmd_rm(args: argparse.Namespace) -> None:
 
         if meta["mode"] == "full":
             stop_lane_processes(task, meta)
-            if meta.get("dbOwned"):
-                db = meta["postgresDb"]
-                drop_pg_db(db)
-                print(f"Dropped Postgres DB '{db}'.")
+        # The prompt and server shutdown can give an editor time to save new work.
+        if checkout == "clone" and (not args.yes or meta["mode"] == "full"):
+            check_managed_checkouts(task, meta, checkout, args.force)
+        if meta["mode"] == "full" and meta.get("dbOwned"):
+            db = meta["postgresDb"]
+            drop_pg_db(db)
+            print(f"Dropped Postgres DB '{db}'.")
 
+        # A clone's branches belong to its own .git directory, never the primary.
         for name, info in meta.get("repos", {}).items():
-            if info.get("managed"):
+            if checkout == "worktree" and info.get("managed"):
                 wt_path = Path(info["path"]).resolve()
-                if env_dir(task) not in wt_path.parents:
-                    die(f"Managed worktree path '{wt_path}' is outside lane root; aborting.")
                 if wt_path.exists():
                     rm_cmd = ["git", "-C", str(base_map[name]), "worktree", "remove"]
                     if args.force:
@@ -1972,19 +2376,21 @@ def cmd_db_plan(args: argparse.Namespace) -> None:
 
 def cmd_config(args: argparse.Namespace) -> None:
     # the page reads this instead of parsing the source
+    live = main_config_paths()
     values = {
         "LANES_ROOT": str(LANES_ROOT), "LANES_ENV": str(LANES_ENV), "WORKSPACE": str(WORKSPACE),
         "TOMCAT_HOME": str(TOMCAT_HOME), "BASE_SEMOSS": str(BASE_SEMOSS), "BASE_MONOLITH": str(BASE_MONOLITH),
         "BASE_SEMOSSWEB": str(BASE_SEMOSSWEB), "MVN_BIN": str(MVN_BIN), "PG_BIN": str(PG_BIN),
         "REDIS_BIN": str(REDIS_BIN), "REDIS_CLI": str(REDIS_CLI), "RG_BIN": str(RG_BIN),
         "PNPM_1218_LAUNCHER": str(PNPM_1218_LAUNCHER), "LANE_JAVA_HOME": LANE_JAVA_HOME,
-        "LANE_JAVA_VERSIONS": " ".join(LANE_JAVA_VERSIONS), "RUNTIME_CONFIG_DIR": str(RUNTIME_CONFIG_DIR),
+        "LANE_JAVA_VERSIONS": " ".join(LANE_JAVA_VERSIONS), "RUNTIME_CONFIG_DIR": str(live["RDF_Map.prop"].parent),
+        "RUNTIME_MAP": str(live["RDF_Map.prop"]), "RUNTIME_SOCIAL": str(live["social.properties"]),
         "MS_HOST": MS_HOST, "PG_TEMPLATE": PG_TEMPLATE,
     }
     # RG_BIN is not checked: without ripgrep clone_runtime walks the files itself
     checks = {
         "WORKSPACE": WORKSPACE, "TOMCAT_HOME": TOMCAT_HOME, "BASE_SEMOSS": BASE_SEMOSS, "BASE_MONOLITH": BASE_MONOLITH,
-        "RUNTIME_CONFIG_DIR": RUNTIME_CONFIG_DIR / "RDF_Map.prop",
+        "RUNTIME_MAP": live["RDF_Map.prop"], "RUNTIME_SOCIAL": live["social.properties"],
         "MVN_BIN": MVN_BIN, "PG_BIN": PG_BIN / "psql", "REDIS_BIN": REDIS_BIN,
         "LANE_JAVA_HOME": Path(LANE_JAVA_HOME) / "bin" / "java" if LANE_JAVA_HOME else None,
     }
@@ -2003,21 +2409,25 @@ def main() -> None:
     p_new = sub.add_parser("new", help="Create a new task lane")
     p_new.add_argument("task")
     p_new.add_argument("--mode", choices=["full", "ui-only"], default="full")
-    p_new.add_argument("--repos", default="", help="Comma-separated repos to create branches/worktrees for: semoss,monolith,web")
+    p_new.add_argument("--checkout", choices=["worktree", "clone"], default="worktree", help="Use linked worktrees (default) or independent full local clones for lane-owned checkouts")
+    p_new.add_argument("--repos", default="", help="Comma-separated repos to create branches for: semoss,monolith,web")
     p_new.add_argument("--from", dest="from_ref", default="origin/dev")
-    p_new.add_argument("--pr", type=int, help="Check out the head of this pull request (read-only review lane): needs exactly one repo in --repos; that repo gets a detached worktree at pull/<n>/head, the rest come from --from")
-    p_new.add_argument("--branch", help="Name of the branch created in the --repos worktrees (default: lane/<task>)")
+    p_new.add_argument("--pr", type=int, help="Check out the head of this pull request (read-only review lane): needs exactly one repo in --repos; that repo gets a detached checkout at pull/<n>/head, the rest come from --from")
+    p_new.add_argument("--branch", help="Name of the branch created in the --repos checkouts (default: lane/<task>)")
     p_new.add_argument("--semoss", help="Attach existing Semoss worktree path (must not be primary checkout)")
     p_new.add_argument("--monolith", help="Attach existing Monolith worktree path (must not be primary checkout)")
     p_new.add_argument("--web", help="Attach existing SemossWeb worktree path")
-    p_new.add_argument("--db", choices=["isolated", "shared"], default="isolated")
+    p_new.add_argument("--db", choices=["isolated", "shared"], default="isolated", help="Use isolated. Legacy shared is refused to protect main's security database.")
     p_new.add_argument("--db-plan", help="Per-database settings over LANE_DB_PLAN, e.g. modellogs:snapshot_copy,themes:fresh_copy (settings: snapshot_copy fresh_copy empty no_chats shared)")
-    p_new.add_argument("--redis", choices=["on", "off"], default="on")
+    p_new.add_argument("--redis", choices=["inherit", "on", "off"], default="inherit", help="Default: use main's Redis feature settings with a private local instance")
     p_new.add_argument("--with-rooms", action="store_true")
     p_new.add_argument("--with-node-modules", action="store_true", help="Also copy project node_modules (left out by default; only needed to rebuild an app's client in the lane)")
-    p_new.add_argument("--with-scheduler", action="store_true")
+    scheduling = p_new.add_mutually_exclusive_group()
+    scheduling.add_argument("--with-scheduler", dest="scheduler", action="store_const", const="on", help="Force scheduling on even when disabled on main")
+    scheduling.add_argument("--no-scheduler", dest="scheduler", action="store_const", const="off", help="Disable scheduling in this lane (default: inherit main)")
+    p_new.set_defaults(scheduler="inherit")
     p_new.add_argument("--no-build", action="store_true", help="Skip initial WAR build during new (builds on first up/reload after your edits)")
-    p_new.add_argument("--fetch", action="store_true", help="Run `git fetch origin` before creating worktrees")
+    p_new.add_argument("--fetch", action="store_true", help="Run `git fetch origin` before creating checkouts")
     p_new.add_argument("--slot", type=int)
     p_new.set_defaults(func=cmd_new)
 
@@ -2061,6 +2471,13 @@ def main() -> None:
     p_st.add_argument("--json", action="store_true", help="Machine-readable lanes (state, ports, url, logs folder, repos)")
     p_st.set_defaults(func=cmd_status)
 
+    p_sync = sub.add_parser("sync-config", help="Refresh a stopped lane's settings from main without resetting its data")
+    p_sync.add_argument("task")
+    p_sync.add_argument("--dry-run", action="store_true", help="List changed files without writing (also works on a running lane)")
+    p_sync.add_argument("--scheduler", choices=["inherit", "on", "off"], help="Change this lane's saved scheduler preference")
+    p_sync.add_argument("--redis", choices=["inherit", "on", "off"], help="Change this lane's saved Redis preference")
+    p_sync.set_defaults(func=cmd_sync_config)
+
     p_rs = sub.add_parser("reset-data", help="Reset lane runtime files and owned Postgres DB from template")
     p_rs.add_argument("task")
     p_rs.add_argument("--with-rooms", action="store_true")
@@ -2071,11 +2488,14 @@ def main() -> None:
     p_rm = sub.add_parser("rm", help="Tear down and delete a lane")
     p_rm.add_argument("task")
     p_rm.add_argument("--yes", "-y", action="store_true")
-    p_rm.add_argument("--force", action="store_true", help="Discard uncommitted changes in managed worktrees (never force-deletes branches)")
+    p_rm.add_argument("--force", action="store_true", help="Discard uncommitted changes in managed checkouts. Does not override clone history or stash checks.")
     p_rm.set_defaults(func=cmd_rm)
 
     args = parser.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except (OSError, UnicodeError) as exc:
+        die(str(exc))
 
 
 if __name__ == "__main__":

@@ -6,8 +6,23 @@ import net from "node:net"
 import path from "node:path"
 import { promisify } from "node:util"
 
+import { readChanges, readFileDiff } from "./changes"
 import { DEMO, ENVS_DIR, LANES_ROOT } from "./config"
-import { GITHUB_REPOS, type Issue, type IssueRef, type IssueSummary, MAIN_PORT, type Pull, type PullFilter, type PullSummary, type RepoKey } from "./logic"
+import {
+  DEV_REF,
+  type FileChange,
+  type FileDiff,
+  GITHUB_REPOS,
+  type Issue,
+  type IssueRef,
+  type IssueSummary,
+  MAIN_PORT,
+  type Pull,
+  type PullFilter,
+  type PullSummary,
+  type RepoChanges,
+  type RepoKey,
+} from "./logic"
 
 const run = promisify(execFile)
 
@@ -21,6 +36,10 @@ type Probes = {
   mainUp(): Promise<boolean>
   git(repo: string): Promise<GitInfo>
   refs(repo: string): Promise<string[]>
+  /** what a checkout holds that dev does not: commits since it left dev, edits not committed, files not added; throws with git's message */
+  changes(repo: string): Promise<RepoChanges>
+  /** one of those files as a diff; `file` is whatever the browser sent */
+  fileDiff(repo: string, file: string): Promise<FileDiff>
   postgres(constants: Record<string, string>): Promise<PostgresInfo>
   /** open issues of one repo, through the user's own gh login; throws with gh's message */
   issues(repo: RepoKey, search: string, mine: boolean): Promise<IssueSummary[]>
@@ -146,6 +165,8 @@ const real: Probes = {
       return []
     }
   },
+  changes: (repo) => readChanges(repo, DEV_REF),
+  fileDiff: (repo, file) => readFileDiff(repo, DEV_REF, file),
   async postgres(constants) {
     const template = constants.PG_TEMPLATE ?? ""
     if (!constants.PG_BIN || !/^[a-z_]+$/.test(template)) return { ok: false, template: false, error: "The Postgres path is not set in semoss-env." }
@@ -221,6 +242,43 @@ const DEMO_PULLS: (Pull & { requested: boolean; mine: boolean })[] = [
   body: "What changed and how to try it.",
 }))
 
+// Made-up changes for `pnpm demo`: a Semoss checkout on a branch has one edit, and one with uncommitted changes also a new file.
+const demoPatch = (path: string, ...lines: string[]) => [`diff --git a/${path} b/${path}`, ...lines].join("\n") + "\n"
+const DEMO_CHANGES: { file: FileChange; text: string }[] = [
+  {
+    file: { path: "src/prerna/engine/impl/model/ModelRouter.java", added: 2, deleted: 1, untracked: false },
+    text: demoPatch(
+      "src/prerna/engine/impl/model/ModelRouter.java",
+      "index 4f2a91c..c4ed3dc 100644",
+      "--- a/src/prerna/engine/impl/model/ModelRouter.java",
+      "+++ b/src/prerna/engine/impl/model/ModelRouter.java",
+      "@@ -212,5 +212,6 @@ public class ModelRouter {",
+      " \tfor (IModelEngine engine : this.engines) {",
+      "-\t\treturn engine.ask(question);",
+      "+\t\tif (!engine.isAvailable()) continue;",
+      "+\t\treturn engine.ask(question, this.systemPrompt);",
+      " \t}",
+      ' \tthrow new IllegalStateException("No model engine is available");'
+    ),
+  },
+  {
+    file: { path: "src/prerna/engine/impl/model/RouterFallback.java", added: null, deleted: null, untracked: true },
+    text: demoPatch(
+      "src/prerna/engine/impl/model/RouterFallback.java",
+      "new file mode 100644",
+      "index 0000000..9be1d07",
+      "--- /dev/null",
+      "+++ b/src/prerna/engine/impl/model/RouterFallback.java",
+      "@@ -0,0 +1,5 @@",
+      "+package prerna.engine.impl.model;",
+      "+",
+      "+public interface RouterFallback {",
+      "+\tIModelEngine next(IModelEngine failed);",
+      "+}"
+    ),
+  },
+]
+
 // Stand-ins for `pnpm demo`: scripts/demo.mjs and its fake semoss-env keep demo-state.json up to date.
 type DemoState = { mainUp: boolean; running: Record<string, { ready: boolean; port: number }>; git: Record<string, GitInfo>; refs: string[] }
 const demoState = (): DemoState => JSON.parse(fs.readFileSync(path.join(LANES_ROOT, "demo-state.json"), "utf8"))
@@ -233,6 +291,14 @@ const demo: Probes = {
   mainUp: async () => demoState().mainUp,
   git: async (repo) => demoState().git[repo] ?? { branch: "missing", dirty: false },
   refs: async () => demoState().refs,
+  async changes(repo) {
+    const git = demoState().git[repo]
+    if (!git) throw new Error("This checkout's folder is missing.")
+    const edited = path.basename(repo) === "Semoss" && !git.branch.startsWith("detached@") // the made-up files are Java
+    const mine = edited ? DEMO_CHANGES.filter(({ file }) => git.dirty || !file.untracked) : []
+    return { base: "4f2a91c", files: mine.map(({ file }) => file), more: 0 }
+  },
+  fileDiff: async (_repo, file) => ({ text: DEMO_CHANGES.find((change) => change.file.path === file)?.text ?? "", cut: false }),
   postgres: async () => ({ ok: true, template: true, error: "" }),
   issues: async (repo, search, mine) =>
     DEMO_ISSUES.filter(

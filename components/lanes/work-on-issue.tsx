@@ -7,7 +7,8 @@ import * as React from "react"
 
 import { AgentOption, queueAgent } from "@/components/lanes/auto-start"
 import { LaneLine, sendCommand } from "@/components/lanes/bits"
-import { laneStatus } from "@/components/lanes/lane-parts"
+import { CheckoutChoice, preferredCheckout } from "@/components/lanes/checkout-choice"
+import { SchedulerChoice, laneStatus } from "@/components/lanes/lane-parts"
 import { StartAgent } from "@/components/lanes/launch"
 import { GlowCard } from "@/components/lanes/motion-primitives"
 import { useLaneState, useLanes } from "@/components/lanes/provider"
@@ -19,7 +20,9 @@ import { type Issue, issueDraft, issuePrompt, taskError } from "@/lib/lanes/logi
 export function WorkOnIssue({ issue }: { issue: Issue }) {
   const state = useLaneState()
   const { refresh } = useLanes()
+  const [checkout, setCheckout] = React.useState(() => preferredCheckout(state.checkoutFlag))
   const [thenAgent, setThenAgent] = React.useState(true)
+  const [noScheduler, setNoScheduler] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [problem, setProblem] = React.useState<string | null>(null)
   const key = `${issue.repo}-${issue.number}`
@@ -35,11 +38,12 @@ export function WorkOnIssue({ issue }: { issue: Issue }) {
       action: "new",
       task: draft.task,
       mode: "full",
+      checkout,
       repos: [issue.repo],
       branch: state.branchFlag ? draft.branch : "",
       from: "origin/dev",
       fetch: true,
-      redis: true,
+      noScheduler,
       issue: { repo: issue.repo, number: issue.number, title: issue.title },
       start: true,
     })
@@ -101,6 +105,8 @@ export function WorkOnIssue({ issue }: { issue: Issue }) {
           <dt className="text-muted-foreground">Starts from</dt>
           <dd className="font-mono text-[13px]">origin/dev</dd>
         </dl>
+        <CheckoutChoice value={checkout} onChange={setCheckout} />
+        {state.syncConfigFlag && <SchedulerChoice checked={noScheduler} onChange={setNoScheduler} />}
         <AgentOption checked={thenAgent} onChange={setThenAgent} />
         <div className="flex flex-wrap items-center gap-2">
           <HoverBorderGradient type="button" disabled={busy || Boolean(blocked)} title={blocked || undefined} onClick={make}>

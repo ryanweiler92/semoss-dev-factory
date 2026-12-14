@@ -6,7 +6,9 @@ import * as React from "react"
 
 import { AgentOption, queueAgent } from "@/components/lanes/auto-start"
 import { sendCommand } from "@/components/lanes/bits"
+import { CheckoutChoice } from "@/components/lanes/checkout-choice"
 import { DbPlanFields, useDbPlan } from "@/components/lanes/db-plan-fields"
+import { SchedulerChoice } from "@/components/lanes/lane-parts"
 import { ExpandCollapse, GlowCard } from "@/components/lanes/motion-primitives"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
@@ -14,7 +16,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field"
 import { HoverBorderGradient } from "@/components/ui/hover-border-gradient"
 import { Input } from "@/components/ui/input"
-import { type ControllerState, type DbSetting, type IssueLink, REPO_KEYS, REPO_NAMES, type RepoKey, branchError, issueName, refError, taskError } from "@/lib/lanes/logic"
+import { type Checkout, type ControllerState, type DbSetting, type IssueLink, REPO_KEYS, REPO_NAMES, type RepoKey, branchError, issueName, refError, taskError } from "@/lib/lanes/logic"
 import { cn } from "@/lib/utils"
 
 export type Draft = {
@@ -22,18 +24,20 @@ export type Draft = {
   /** empty = follow the lane name (lane/<name>) */
   branch: string
   mode: "full" | "ui-only"
+  checkout: Checkout
   repos: RepoKey[]
   from: string
   fetch: boolean
-  sharedDb: boolean
   noRedis: boolean
+  noScheduler: boolean
+  // Older kits disable the scheduler unless explicitly enabled.
   withScheduler: boolean
   /** per-database choices over the lanes.env defaults */
   dbPlan: Record<string, DbSetting>
   /** the GitHub issue this lane is for, when it was started from one */
   issue?: IssueLink
 }
-export const BLANK_DRAFT: Draft = { task: "", branch: "", mode: "full", repos: ["semoss"], from: "origin/dev", fetch: true, sharedDb: false, noRedis: false, withScheduler: false, dbPlan: {} }
+export const BLANK_DRAFT: Draft = { task: "", branch: "", mode: "full", checkout: "worktree", repos: ["semoss"], from: "origin/dev", fetch: true, noRedis: false, noScheduler: false, withScheduler: false, dbPlan: {} }
 
 const MODES = [
   { value: "full", title: "Full server", text: "Its own SEMOSS on its own port, with its own files and database." },
@@ -95,8 +99,8 @@ export function NewLaneForm({
   }, [])
 
   const full = draft.mode === "full"
-  const dbPlan = useDbPlan(full && !draft.sharedDb, draft.dbPlan ?? {}, false)
-  const dbPlanBlocked = full && !draft.sharedDb && dbPlan !== null && dbPlan !== "none" && "errors" in dbPlan && dbPlan.errors.length > 0
+  const dbPlan = useDbPlan(full, draft.dbPlan ?? {}, false)
+  const dbPlanBlocked = full && dbPlan !== null && dbPlan !== "none" && "errors" in dbPlan && dbPlan.errors.length > 0
   const showAdvanced = advancedOpen || dbPlanBlocked
   const repos: RepoKey[] = full ? REPO_KEYS.filter((key) => draft.repos.includes(key)) : ["web"]
   // the start point has to exist in every repo the lane builds or checks out
@@ -104,7 +108,7 @@ export function NewLaneForm({
   const known = refs && refs !== "failed" ? refs : null
   const suggestions = known ? known[needed[0]].filter((ref) => needed.every((key) => known[key].includes(ref))) : []
   const branch = draft.branch || (draft.task ? `lane/${draft.task}` : "")
-  const taken = known && branch ? repos.filter((key) => known[key].includes(branch)).map((key) => REPO_NAMES[key]) : []
+  const taken = draft.checkout === "worktree" && known && branch ? repos.filter((key) => known[key].includes(branch)).map((key) => REPO_NAMES[key]) : []
 
   const nameProblem = draft.task
     ? taskError(
@@ -119,7 +123,7 @@ export function NewLaneForm({
       ? null
       : (branchError(branch) ??
         (taken.length
-          ? `${taken.join(" and ")} already ${taken.length > 1 ? "have" : "has"} a branch named ${branch}. The lane tool only makes new branches: choose another name, or delete that branch first.`
+          ? `${taken.join(" and ")} already ${taken.length > 1 ? "have" : "has"} a branch named ${branch}. Choose another name${state.checkoutFlag ? " or select Full clone" : ""}.`
           : null))
   const fromProblem = refError(draft.from)
   const fromUnknown = !fromProblem && known !== null && !suggestions.includes(draft.from)
@@ -134,14 +138,15 @@ export function NewLaneForm({
       action: "new",
       task: draft.task,
       mode: draft.mode,
+      checkout: draft.checkout,
       repos,
       branch: repos.length && state.branchFlag ? branch : "",
       from: draft.from,
       fetch: draft.fetch,
-      sharedDb: draft.sharedDb,
-      dbPlan: full && !draft.sharedDb && dbPlan !== "none" && Object.keys(draft.dbPlan ?? {}).length ? draft.dbPlan : undefined,
-      redis: !draft.noRedis,
-      withScheduler: draft.withScheduler,
+      dbPlan: full && dbPlan !== "none" && Object.keys(draft.dbPlan ?? {}).length ? draft.dbPlan : undefined,
+      redis: draft.noRedis ? false : undefined,
+      noScheduler: state.syncConfigFlag && draft.noScheduler,
+      withScheduler: !state.syncConfigFlag && draft.withScheduler,
       issue: draft.issue,
       start,
     })
@@ -253,6 +258,8 @@ export function NewLaneForm({
             </FieldDescription>
           </FieldSet>
 
+          <CheckoutChoice value={draft.checkout} onChange={(checkout) => set({ checkout })} />
+
           <div className="grid items-start gap-6 sm:grid-cols-2">
             <Field data-invalid={branchProblem ? true : undefined} data-disabled={!repos.length || !state.branchFlag}>
               <FieldLabel htmlFor={`${id}-branch`}>Branch name</FieldLabel>
@@ -278,7 +285,9 @@ export function NewLaneForm({
                       ? "Tick a repo above to get a branch."
                       : !state.branchFlag
                         ? "This copy of the lane tool cannot name branches; it always uses this one."
-                        : "Made new in each ticked repo, at the start point."}
+                        : draft.checkout === "clone"
+                          ? "Created at the start point, even if another folder uses this name."
+                          : "Made new in each ticked repo, at the start point."}
                   </FieldDescription>
                 )}
               </div>
@@ -341,26 +350,27 @@ export function NewLaneForm({
                 className="inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-md font-medium transition-colors hover:text-foreground/80"
               >
                 <ChevronRightIcon aria-hidden className={cn("size-4 text-muted-foreground transition-transform duration-150", showAdvanced && "rotate-90")} />
-                Database, Redis and scheduler{dbPlanBlocked ? " (needs a fix)" : ""}
+                {state.syncConfigFlag ? "Database and Redis" : "Database, Redis and scheduler"}{dbPlanBlocked ? " (needs a fix)" : ""}
               </button>
               <ExpandCollapse open={showAdvanced}>
                 <div className="mt-4 flex flex-col gap-4">
-                  {!draft.sharedDb && dbPlan !== "none" && <DbPlanFields report={dbPlan} overrides={draft.dbPlan ?? {}} onChange={(next) => set({ dbPlan: next })} />}
-                  <Option checked={draft.sharedDb} onChange={(on) => set({ sharedDb: on })} title="Use the main server's database instead of a copy">
-                    Every database shared with main. Risky: on startup the lane deletes security records for apps it has no files for, on main.
+                  {dbPlan !== "none" && <DbPlanFields report={dbPlan} overrides={draft.dbPlan ?? {}} onChange={(next) => set({ dbPlan: next })} />}
+                  <Option checked={draft.noRedis} onChange={(on) => set({ noRedis: on })} title="Disable Redis in this lane">
+                    {state.syncConfigFlag ? "By default, the lane runs its own Redis when main has Redis enabled." : "Only for work that does not need Redis."}
                   </Option>
-                  <Option checked={draft.noRedis} onChange={(on) => set({ noRedis: on })} title="Run without its own Redis">
-                    Only for work that does not need Redis.
-                  </Option>
-                  <Option checked={draft.withScheduler} onChange={(on) => set({ withScheduler: on })} title="Run scheduled jobs in this lane">
-                    Off unless ticked, so that jobs such as the mail sync do not run a second time here.
-                  </Option>
+                  {!state.syncConfigFlag && (
+                    <Option checked={draft.withScheduler} onChange={(on) => set({ withScheduler: on })} title="Run scheduled jobs in this lane">
+                      This older kit disables scheduling by default. Enabling it can run copied jobs twice.
+                    </Option>
+                  )}
                 </div>
               </ExpandCollapse>
             </div>
           )}
 
-          {full && !draft.sharedDb && !state.setup.postgres.ok && (
+          {full && state.syncConfigFlag && <SchedulerChoice checked={draft.noScheduler} onChange={(off) => set({ noScheduler: off })} />}
+
+          {full && !state.setup.postgres.ok && (
             <Caution>Postgres did not answer just now ({state.setup.postgres.error}). A lane with its own database needs Postgres running.</Caution>
           )}
 

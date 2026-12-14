@@ -5,6 +5,7 @@ import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import * as React from "react"
 
+import { preferredCheckout } from "@/components/lanes/checkout-choice"
 import { readJson } from "@/components/lanes/filters"
 import { refFromKey } from "@/components/lanes/issues-view"
 import { PageHeader } from "@/components/lanes/lane-parts"
@@ -20,8 +21,9 @@ export function NewLaneView() {
   const params = useSearchParams()
   const issueRef = refFromKey(params.get("issue"))
   const retry = params.get("retry")
+  const [blank] = React.useState(() => ({ ...BLANK_DRAFT, checkout: preferredCheckout(state.checkoutFlag) }))
   const [draft, setDraft] = React.useState<Draft | null>(() =>
-    retry && lastDraft?.task === retry ? lastDraft : retry ? { ...BLANK_DRAFT, task: retry } : issueRef ? null : BLANK_DRAFT
+    retry && lastDraft?.task === retry ? lastDraft : retry ? { ...blank, task: retry } : issueRef ? null : blank
   )
   const [problem, setProblem] = React.useState<string | null>(null)
   const issueUrl = issueRef ? `/api/issues/${issueRef.repo}/${issueRef.number}` : null
@@ -32,17 +34,17 @@ export function NewLaneView() {
     readJson<Issue>(issueUrl)
       .then((issue) => {
         if (stopped) return
-        setDraft((old) => old ?? { ...BLANK_DRAFT, ...issueDraft(issue), repos: [issue.repo], issue: { repo: issue.repo, number: issue.number, title: issue.title } })
+        setDraft((old) => old ?? { ...blank, ...issueDraft(issue), repos: [issue.repo], issue: { repo: issue.repo, number: issue.number, title: issue.title } })
       })
       .catch((error: Error) => {
         if (stopped) return
         setProblem(`Could not read the issue, so the form starts empty. ${error.message}`)
-        setDraft((old) => old ?? BLANK_DRAFT)
+        setDraft((old) => old ?? blank)
       })
     return () => {
       stopped = true
     }
-  }, [issueUrl])
+  }, [blank, issueUrl])
 
   const canCreate = state.toolFound && Boolean(state.setup.runtimeBase)
   return (

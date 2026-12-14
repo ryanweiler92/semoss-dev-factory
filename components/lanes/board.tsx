@@ -56,6 +56,9 @@ function LaneTile({ lane, index }: { lane: Lane; index: number }) {
             <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
               <span className="font-medium text-foreground">{word}</span>
               {detail && <span>{detail}</span>}
+              {lane.repos.some((repo) => repo.role === "branch" || repo.role === "build-copy") && (
+                <span>{lane.checkout === "clone" ? "Full clone" : "Worktree"}</span>
+              )}
             </p>
           </div>
           {lane.instructions && (
