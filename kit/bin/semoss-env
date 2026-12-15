@@ -167,6 +167,22 @@ def norm_id(task: str) -> str:
     return re.sub(r"[^a-z0-9_]", "_", task.lower())
 
 
+def m2_lane_dir(task: str) -> Path:
+    # lane builds pass no -Dmaven.repo.local, so they install into the default repo
+    return Path.home() / ".m2" / "repository" / "org" / "semoss" / "semoss" / f"0.0.1-{norm_id(task)}-SNAPSHOT"
+
+
+def rmtree_writable(path: Path) -> None:
+    # the sandbox chroot keeps read-only copies (dr-xr-xr-x) that rmtree cannot delete inside
+    os.chmod(path, os.lstat(path).st_mode | 0o700)
+    for root, dirs, _files in os.walk(path):
+        for d in dirs:
+            p = os.path.join(root, d)
+            if not os.path.islink(p):
+                os.chmod(p, os.lstat(p).st_mode | 0o700)
+    shutil.rmtree(path)
+
+
 def cookie_name(task: str) -> str:
     return f"monolith_{norm_id(task)}"
 
@@ -2361,8 +2377,14 @@ def cmd_rm(args: argparse.Namespace) -> None:
                     if br_res.returncode != 0:
                         print(f"Kept {name} branch '{branch}' (contains unmerged commits or still referenced).")
 
-        shutil.rmtree(env_dir(task))
+        rmtree_writable(env_dir(task))
         print(f"Removed lane '{task}'.")
+
+        # drop this lane's Semoss install from the Maven repo, unless another lane maps to the same name
+        m2 = m2_lane_dir(task)
+        if m2.is_dir() and norm_id(task) not in {norm_id(t) for t in all_tasks()}:
+            shutil.rmtree(m2)
+            print(f"Removed {m2.name} from the Maven repo.")
 
 
 def cmd_db_plan(args: argparse.Namespace) -> None:
